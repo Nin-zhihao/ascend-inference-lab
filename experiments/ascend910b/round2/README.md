@@ -1,7 +1,7 @@
 # Round 2 preflight
 
 `baseline-manifest.json` links the frozen first-round inputs, source and image
-fingerprints. `host-preflight.json` records what was rechecked on arm-lab
+fingerprints. `host-preflight.json` records what was rechecked on ARM
 without stopping production. The config and index were rehashed this time;
 the individual large weight shard hashes in the manifest are from round 1 and
 must be rechecked before formal measurements.
@@ -69,7 +69,7 @@ replay and why the slot screen keeps expert prefetch disabled.
 
 `SLOT-SCREEN.md` and `slot-freeze-242/freeze.json` record the completed
 slot screen and freeze W4/112 and W8/128, the 30-cell protocol and sample
-hashes. Formal input IDs are stored in `round2/formal-inputs-242` on arm-lab.invalid.
+hashes. Formal input IDs are stored in `round2/formal-inputs-242` on HOST.
 
 `PIECEWISE-GATE.md` records candidate graph startup and replay attempts 245/246.
 The slice works at C1/C4, but the C8/C16 outputs differ. Treat 5.2 as an open

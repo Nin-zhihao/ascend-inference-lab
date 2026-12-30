@@ -4,7 +4,7 @@
 
 ## 环境与对照
 
-`a2-lab` 单颗 Ascend 910B4-1，64 GiB HBM，HDK 26.1.1。vLLM Ascend 专用镜像 `sha256:bd18973e7c9131dc6ce75437fb41178314becddecdcb71f313190c12d325ddd1`，容器 CANN 9.3.0.P253，服务端 vLLM `65ada0c40`，插件 `1557e5b95`。客户端使用 AISBench `3.1.20260630`，通过同机回环向 `/v1/completions` 发流式请求。检查点为本机 `Eco-Tech/Qwen4-35B-A3B-w4a8`，固定 BF16、TP1、纯文本、分块 prefill，关闭前缀缓存。A 为 eager，B 为 `FULL_DECODE_ONLY`，C 在 B 上叠加 MTP3。
+`A2` 单颗 Ascend 910B4-1，64 GiB HBM，HDK 26.1.1。vLLM Ascend 专用镜像 `sha256:bd18973e7c9131dc6ce75437fb41178314becddecdcb71f313190c12d325ddd1`，容器 CANN 9.3.0.P253，服务端 vLLM `65ada0c40`，插件 `1557e5b95`。客户端使用 AISBench `3.1.20260630`，通过同机回环向 `/v1/completions` 发流式请求。检查点为本机 `Eco-Tech/Qwen4-35B-A3B-w4a8`，固定 BF16、TP1、纯文本、分块 prefill，关闭前缀缓存。A 为 eager，B 为 `FULL_DECODE_ONLY`，C 在 B 上叠加 MTP3。
 
 并发 1 各档共用 `max_model_len=135168` 和 `max_num_seqs=1`。首次 `max_num_seqs=8` 在 MRV2 `RequestState.all_token_ids` 的 4,325,376 字节锁页分配处失败。扩并发批次按长度档使用独立且三组共同的上下文和活跃序列上限，因此按同一长度和并发做模式配对。启动脚本、日志和错误见下方原始证据。
 
@@ -19,17 +19,17 @@ MTP 指标以正式窗口前后 Prometheus 计数器差值计算。位置接受�
 ## 查看结果和复现
 
 - [覆盖与配对对比表](tables.md)
-- [逐轮汇总 CSV](summary.csv)
-- [首个正式测试格原始数据](first-formal/r1/)
+- 逐轮汇总 CSV
+- 首个正式测试格原始数据
 - [任务计划](../graph-mtp-aisbench-plan.md)
-- [数据集清单](dataset-manifest.json)与[定长验收脚本](verify_cell.py)
+- 数据集清单与[定长验收脚本](verify_cell.py)
 - [服务脚本](serve.sh)、[AISBench 驱动](run_cell.sh)与[汇总脚本](summarize.py)
 
-服务器证据目录为 `~/qwen4-graph-mtp-aisbench`。归档工作在并发 1、扩并发和独立 profiler 任务之后执行。
+归档工作在并发 1、扩并发和独立 profiler 任务之后执行。
 
-首轮 C 模式六档原生 CSV、JSON、逐请求 JSONL 和 SQLite 时间戳已同步到 [verified-runs](verified-runs/)。[模式证据审计](runtime-audit.json)已逐轮核对图捕获、正式窗口中的 FULL Decode 记录与非零 MTP draft 计数。
+首轮 C 模式六档原生 CSV、JSON、逐请求 JSONL 和 SQLite 时间戳已同步到 verified-runs。模式证据审计已逐轮核对图捕获、正式窗口中的 FULL Decode 记录与非零 MTP draft 计数。
 
-[覆盖审计 CSV](coverage.csv)逐项列出全部 117 个计划轮次，区分运行中、待执行、启动或预检失败和已核验。32K 首轮的原始编排状态会保留；原生结果与执行模式均核对通过后，审计列标为已核验。
+覆盖审计 CSV逐项列出全部 117 个计划轮次，区分运行中、待执行、启动或预检失败和已核验。32K 首轮的原始编排状态会保留；原生结果与执行模式均核对通过后，审计列标为已核验。
 
 逐请求校验也按样本序号逐字比对 AISBench 实际发送的文本。防止两组输入 token 总数相同却实际使用不同文本。
 

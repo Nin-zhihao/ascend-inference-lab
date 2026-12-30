@@ -1,6 +1,6 @@
 # 910B W4A8 回退归因与 D2D 单变量试验（2026-12-04）
 
-新机 `x86-lab` 上使用迁移验收的同一镜像 digest、`output-v3`、TP1、MRV2 eager、8 GiB KV、112 槽、LRU、同步 demand 和关闭预测。两侧用同一份 1,024-token 混合领域提示，greedy、seed 42、固定输出 32 token。诊断容器使用 18081。模型、槽配置、原生 MoE、正式样本和生产 guard 均沿用已有冻结配置。启动依赖见 `../migration-20261203/validate_target.py`。脚本和该模块放在新机迁移目录，worker 从同目录挂载的 `/migration` 加载。
+新机 `x86` 上使用迁移验收的同一镜像 digest、`output-v3`、TP1、MRV2 eager、8 GiB KV、112 槽、LRU、同步 demand 和关闭预测。两侧用同一份 1,024-token 混合领域提示，greedy、seed 42、固定输出 32 token。诊断容器使用 18081。模型、槽配置、原生 MoE、正式样本和生产 guard 均沿用已有冻结配置。启动依赖见 `../migration-20261203/validate_target.py`。脚本和该模块放在新机迁移目录，worker 从同目录挂载的 `/migration` 加载。
 
 ## 4.4 同调度、同前缀 C4
 

@@ -1,14 +1,14 @@
 # 在 910B4-1 上复现 Mooncake 分级缓存实验
 
-在 `x86-lab.invalid` 上复现前，先按 [CPU 异常与实验绑核](../../../../docs/910B-CPU异常与实验绑核.md) 检查容器和压测进程。历史命令不保证自动避开异常核。
+在 `HOST` 上复现前，先按 [CPU 异常与实验绑核](../../../../docs/910B-CPU异常与实验绑核.md) 检查容器和压测进程。历史命令不保证自动避开异常核。
 
 实测结论见[实验报告](../../../../docs/910B-Mooncake分级卸载实验报告.md)。`configs` 保存五组实测启动参数，`evidence` 保留逐请求结果、实际 Docker 命令、日志和资源采样。`summary.json` 汇总计时与精度结果。原始权重、wheel 和缓存数据文件留在实验机。
 
 ## 准备
 
-在 `labuser@x86-lab.invalid` 的 `/home/labuser/workspace/kv-mooncake-910b` 执行。使用 Python 3.12、Docker 和已有 `sudo -n` 权限。`run_experiment.py` 读取相邻目录中的 `strata-910b-migration-20261203/models/w8-canonical`，复用 `strata-w8-55217/check_npu_idle.py` 和 `service-qualification.WXjO1w/v2-board.lock`。板卡占用时程序会退出。已有联合实验恢复后，复测需另找空闲窗口。
+在 `HOST` 的 `$KV_ROOT` 执行。使用 Python 3.12、Docker 和已有 `sudo -n` 权限。`run_experiment.py` 读取相邻目录中的 `strata-910b-migration-20261203/models/w8-canonical`，复用 `strata-w8-55217/check_npu_idle.py` 和 `$LOCK_FILE`。板卡占用时程序会退出。已有联合实验恢复后，复测需另找空闲窗口。
 
-将本目录代码和配置放在实验目录，把[固定输入](../kv.gCYJakCH/sessions.json)放到同级 `sessions.json`，SHA256 为 `c007ff9585d6da43fd3cd0013a2fea05c109d0686984581831838f7882146f44`。前 12 条用于计时，第 13 条用于预热。已有 `evidence/E1-o6ij9ss3/128/requests.jsonl` 保存所有方案共用的首问输出 token 和精度参考。使用新版原生结果时，以新目录名替换 `--ref`。
+将本目录代码和配置放在实验目录，把固定输入放到同级 `sessions.json`，SHA256 为 `c007ff9585d6da43fd3cd0013a2fea05c109d0686984581831838f7882146f44`。前 12 条用于计时，第 13 条用于预热。已有 `evidence/E1-o6ij9ss3/128/requests.jsonl` 保存所有方案共用的首问输出 token 和精度参考。使用新版原生结果时，以新目录名替换 `--ref`。
 
 原生、主存和基础 SSD 使用本机镜像 `20c355f50b3b`。新版通过 [NPU 发行页](https://github.com/kvcache-ai/Mooncake/releases/tag/npu-v0.3.14.post1) 获取 `mooncake_transfer_engine_npu-0.3.14.post1-cp312-cp312-manylinux_2_35_x86_64.whl` 放在构建目录。Dockerfile 校验 SHA256，应用 [#19472](https://github.com/vllm-project/vllm-ascend/pull/19472) 的 `69b8a7a2899a004f9043fefc7073beffdff168ef` 后端改动，保留 0.30 的上下文。原始镜像不改动。预取参考 [Mooncake #4272](https://github.com/kvcache-ai/Mooncake/pull/4272)，运行的是发布包，Master 自报 `f19e6fdc`。
 
@@ -69,7 +69,7 @@ POOL_GIB=2 LOCAL_MIB=64 SSD_MIB=1024 COLD_FILES=1 LEASE_MS=2000 FAST_FLUSH=1 CHE
 
 本轮比较仅图模式 G、图加 MTP2 的 GM，以及再开启主存和 SSD 分级卸载的 GMS。判断卸载增量时看 GM 与 GMS；判断整套优化时看 G 与 GMS。固定输出 1,024 token，S1 是首次长文，S2 是即时续问，S3 是多用户历史轮转。短答补测单独统计。
 
-服务器工作目录为 `/home/labuser/workspace/kv-mooncake-910b/long-v2`。使用 `configs/matrix.json` 中的单元配置，每个单元单独启动服务。运行前需要已有的镜像、模型、板卡锁和文档材料。`matrix_data.py material references` 的 UTF-8 标准输出保存为服务器实验目录下的 `material.txt`，生成时同时读取宿主机技术手册。复现以原始 `data/*.jsonl` 和 `data/manifest.json` 为准。
+服务器工作目录为 `$KV_ROOT/long-v2`。使用 `configs/matrix.json` 中的单元配置，每个单元单独启动服务。运行前需要已有的镜像、模型、板卡锁和文档材料。`matrix_data.py material references` 的 UTF-8 标准输出保存为服务器实验目录下的 `material.txt`，生成时同时读取宿主机技术手册。复现以原始 `data/*.jsonl` 和 `data/manifest.json` 为准。
 
 ```sh
 taskset -c 0-7,12-31 python3 -B matrix.py prepare
@@ -89,4 +89,4 @@ Windows 端执行 `python -X utf8 -B matrix_pull.py`，使用 SSH 拉取完成�
 
 64K C8 的 1 GiB 读写缓冲出现了 `BUFFER_OVERFLOW`。仅长上下文调整暂存空间，64K、128K 分别试用 2、3 GiB，保留 6 GiB 主存池、14 GiB 设备 KV 缓存和 48 GiB 容器上限。目前 64K C8 和 128K C4 因板卡温度暂停。`taskset -c 0-7,12-31 python3 -Bu matrix_followup.py --short-only` 仅接续 8K 和 16K C8 配对。散热问题处理后，去掉 `--short-only` 会先复用现有 64K C8 同轮 GM，单独复测 `-buf2` 候选。监控出现告警时停止队列，已启动时不要重复提交。
 
-在 Windows 本目录执行 `python -X utf8 -B matrix_pull.py --safe`，更新 [本轮工作簿](long-v2/safe-r1/reports/KV矩阵.xlsx)。导出时对照冻结历史摘要、容器参数和读取失败日志。发生读失败的单元即使调度器报告命中，也不参与收益计算；请求明细、日志和失败计数保留。历史未绑核结果另存于原目录。
+在 Windows 本目录执行 `python -X utf8 -B matrix_pull.py --safe`，更新 本轮工作簿。导出时对照冻结历史摘要、容器参数和读取失败日志。发生读失败的单元即使调度器报告命中，也不参与收益计算；请求明细、日志和失败计数保留。历史未绑核结果另存于原目录。

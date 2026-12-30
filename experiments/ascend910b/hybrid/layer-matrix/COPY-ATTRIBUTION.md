@@ -14,4 +14,4 @@
 
 这是 C8 冻结路由的传输诊断。未计入专家计算、请求调度或后台预取收益。该测量不支持把同步现场打包选为 3.1 的候选。下一次有意义的比较是在同一模型的连续 decode 步上，记录实际 miss 字节，并验证热集合或预取是否能降低关键路径上暴露的搬运时间。
 
-[50 条原始计时](copy-attribution.bq6Y4R/probe.log) · [输入及源码哈希](copy-attribution.bq6Y4R/manifest) · [回放脚本](../copy_attribution.py)
+50 条原始计时 · 输入及源码哈希 · [回放脚本](../copy_attribution.py)

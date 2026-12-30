@@ -17,17 +17,17 @@
 
 ### 64K 回读失败与复测
 
-64K C8 第一次将 SSD 上限从 8 GiB 提至 48 GiB，峰值 35.43 GiB，未发生水位淘汰。但 1 GiB 读写缓冲区无法容纳批量读取，日志出现 `BUFFER_OVERFLOW` 和 22 次混合请求加载失败。首问 24/24 正确，续问仅 2/24 正确。服务健康检查仍通过，说明仅靠接口状态会漏掉错误。[该轮记录](../experiments/ascend910b/kv-offload/mooncake/arm-smoke/evidence/failed/E3-64k-n24-c8-S3-fixed-GMS-r0-mowqv86l/log-check.json)不计入性能表。按 [AscendStore 指南](../references/vllm-ascend-v030/docs/source/user_guide/feature_guide/kv_cache_pool_ascend_store.md#L576)，单独把每个进程的 SSD 读写缓冲区调至 2 GiB，不扩大主存池。
+64K C8 第一次将 SSD 上限从 8 GiB 提至 48 GiB，峰值 35.43 GiB，未发生水位淘汰。但 1 GiB 读写缓冲区无法容纳批量读取，日志出现 `BUFFER_OVERFLOW` 和 22 次混合请求加载失败。首问 24/24 正确，续问仅 2/24 正确。服务健康检查仍通过，说明仅靠接口状态会漏掉错误。该轮记录不计入性能表。按 AscendStore 指南，单独把每个进程的 SSD 读写缓冲区调至 2 GiB，不扩大主存池。
 
 复测 48/48 条请求通过，24 条续问均恢复历史。外部恢复 1,465,344 / 1,572,864 个输入 token（93.16%），重算 107,520 个。平均排队从 24.26 秒降到 2.99 秒。整轮吞吐提高 51.57%，16K 对应为 28.60%。64K 的收益对应扩容和缓冲区调整后的组合，不能全部归给扩大 SSD。
 
 64K 实测 SSD 峰值 36.87 GiB，整卡显存峰值 56.93 → 57.08 GiB。容器内存峰值 7.79 → 46.91 GiB，距上限约 1.09 GiB。文件缓存和匿名内存各自峰值为 39.06、7.87 GiB，非同一时刻，不直接相加。建议复测时保持现有预算，关注内存回收和尾延迟。
 
-两档扩容成功组均达到目标并发，观察到对应图重放，无抢占、磁盘水位淘汰或加载失败。续问窗口整盘读取分别约 10.60 和 30.93 GiB。外部恢复量包含主存和 SSD，不能逐 token 归因到物理磁盘。实验容器已退出，设备 3 空闲。下一步建议对两档分别做三轮独立配对复测和固定参考 token 检查，再决定可对外使用的数字。
+两档扩容成功组均达到目标并发，观察到对应图重放，无抢占、磁盘水位淘汰或加载失败。续问窗口整盘读取分别约 10.60 和 30.93 GiB。外部恢复量包含主存和 SSD，不能逐 token 归因到物理磁盘。下一步建议对两档分别做三轮独立配对复测和固定参考 token 检查，再决定可对外使用的数字。
 
 ## 历史对照：8 GiB SSD 上限
 
-首轮在 arm-lab 上跑通了 16K 输入、16 并发和 64K 输入、8 并发。两档都没有复用历史：开启 Mooncake 后，56 条续问仍然全部重算。这四组数据保留为未命中时的开销对照。
+首轮在 ARM 上跑通了 16K 输入、16 并发和 64K 输入、8 并发。两档都没有复用历史：开启 Mooncake 后，56 条续问仍然全部重算。这四组数据保留为未命中时的开销对照。
 
 ### 实测表现
 
@@ -55,26 +55,22 @@
 
 ## 扩容复现方法
 
-在 ARM 服务器的 `~/workspace/kv-mooncake-910b/arm-smoke` 下串行运行。下面两条命令分别引用对应基线的首答，参数仅作用于本次实验。若需复现失败场景，把第二条命令中的 `ARM_SSD_BUFFER_GIB` 设为 `1`。默认运行器仍使用 8 GiB 磁盘和 1 GiB 缓冲。
+在 ARM 服务器的 `$KV_ROOT/arm-smoke` 下串行运行。下面两条命令分别引用对应基线的首答，参数仅作用于本次实验。若需复现失败场景，把第二条命令中的 `ARM_SSD_BUFFER_GIB` 设为 `1`。默认运行器仍使用 8 GiB 磁盘和 1 GiB 缓冲。
 
 ```bash
-py=~/.local/share/uv/python/cpython-3.12-linux-aarch64-gnu/bin/python3.12
-ARM_SSD_GIB=24 ARM_REF="$PWD/E3-16k-n32-c16-S3-fixed-GM-r0-jti_sf7m" ARM_CELL=E3-16k-n32-c16-S3-fixed-GMS-r0 "$py" -u run.py
-ARM_SSD_GIB=48 ARM_SSD_BUFFER_GIB=2 ARM_REF="$PWD/E3-64k-n24-c8-S3-fixed-GM-r0-2n3rqnm2" ARM_CELL=E3-64k-n24-c8-S3-fixed-GMS-r0 "$py" -u run.py
+py=python3.12
+ARM_SSD_GIB=24 ARM_REF="${GM_16K:?}" ARM_CELL=E3-16k-n32-c16-S3-fixed-GMS-r0 "$py" -u run.py
+ARM_SSD_GIB=48 ARM_SSD_BUFFER_GIB=2 ARM_REF="${GM_64K:?}" ARM_CELL=E3-64k-n24-c8-S3-fixed-GMS-r0 "$py" -u run.py
 ```
 
 ## 条件与复核
 
 - 鲲鹏 920，单卡 910B4-1，Qwen3.6-35B-A3B W8A8，容器 CANN 9.2.1、vLLM-Ascend 0.30.0、Mooncake 0.3.14.post1。设备 KV 14 GiB，主存池配置 `6GB`，容器内存上限 48 GiB。详见 [ARM 适配记录](910B-ARM-Mooncake适配记录.md)。
 - 首问并发 4，生成 128 token，全部完成后等待约 12 秒，再按原顺序分批续问，固定生成 1,024 token。卸载组读入同档基线首答作为冻结历史。首个 16K 卸载容器因挂载冲突未能启动，改为独立只读挂载后重跑，启动失败未计入统计。
-- 原始四组均观察到目标运行数、各批输出流重叠达到目标并发及对应的图重放形状，没有抢占。224 条请求均通过长度和检索检查，停服前健康且无 OOM。四组首条 ERROR 都晚于停服信号。没有做逐位置数值一致性验证。实验容器均已退出，物理设备 3 空闲。
-- [汇总 CSV](../experiments/ascend910b/kv-offload/mooncake/arm-smoke/evidence/arm-matrix.csv) 的时间列为毫秒，容量为 GiB，`nvme_mib` 为 MiB。以 `run` 对应服务器 `/home/armuser/workspace/kv-mooncake-910b/arm-smoke/` 下同名目录。每组保留请求、服务日志和采样，本地附分批数据与停服检查。
-- 复现原始四组：在该服务器的 `arm-smoke` 目录使用已安装的 Python 3.12 运行 `python3.12 pairs.py`。在本地同名目录运行 `python compare.py evidence` 重算配对变化。执行规范：`./AGENTS.md`。
+- 原始四组均观察到目标运行数、各批输出流重叠达到目标并发及对应的图重放形状，没有抢占。224 条请求均通过长度和检索检查，停服前健康且无 OOM。四组首条 ERROR 都晚于停服信号。没有做逐位置数值一致性验证。
+- 汇总 CSV 的时间列为毫秒，容量为 GiB，`nvme_mib` 为 MiB。原始日志与采样未随仓库发布。
+- 复现原始四组：在该服务器的 `arm-smoke` 目录使用已安装的 Python 3.12 运行 `python3.12 pairs.py`。在本地同名目录运行 `python compare.py evidence` 重算配对变化。
 
-## 扩容后独立复测与八档初筛（执行中）
+## 独立复测
 
-复测只对比图加 MTP2（GM）与在此基础上增加分级卸载（GMS）。两档分别运行三轮，每轮重启服务，顺序为 GM→GMS、GMS→GM、GM→GMS。16K C16 每轮使用 4 组各 32 条历史，SSD 上限 24 GiB，缓冲 1 GiB；64K C8 使用 5 组各 24 条历史，SSD 上限 48 GiB，缓冲 2 GiB。每档使用第一轮 GM 的首答作为全部轮次的冻结历史。复测材料与此前单轮初筛分开，不能合并统计。
-
-每档第一轮卸载服务在计时后另做三个样本的历史恢复和重算对比，检查固定参考序列前 32 步的 Top1、Top10 及自然回答。这是有限精度检查。三轮完成前不对外引用稳定增幅。随后在 C4、12 条历史下执行 1K 到 128K 八档独立初筛。
-
-ARM `arm-smoke` 目录中，队列 `matrix-jNLAS1.log` 记录进度，首个基线另见 `repeat-WDkt4H.log`。`matrix-jNLAS1/` 中每个文件对应已完成单元的运行目录。若中断，先核实原进程和板卡状态、复核失败记录，再用同目录的 Python 3.12 执行 `python3.12 -u repeat.py matrix-jNLAS1`，跳过已确认的单元。本地在 `arm-smoke` 执行 `python -X utf8 collect_repeat.py matrix-jNLAS1`，按已完成单元更新 `evidence/matrix-jNLAS1/reports/`。若只有一侧完成，尚不能计算配对收益。
+[后续三轮配对与八档初筛](kv-offloading/README.md)使用不同的分组和轮数，不与本页单轮合并。

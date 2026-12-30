@@ -76,10 +76,10 @@
 
 客户端并发表示同时发出的请求数。实际 Decode 批次受分块 prefill、调度及 KV 容量影响。捕捉范围覆盖配置请求尺寸，但正式批次未必达到并发上限。
 
-[覆盖表](coverage.csv) · [逐格明细](summary.csv) · [图回放审计](runtime-audit.json) · [AISBench 原始归档](evidence.tar.gz)
+覆盖表 · 逐格明细 · 图回放审计 · AISBench 原始归档
 
 ## 独立诊断
 
 另采集了 1K 和 128K 输入的 profiler trace，每条输出 128 token。128K 使用单序列、135,168 token 上下文的独立服务，超出本次正式矩阵。
 
-[Profiler 原始归档](profile.tar.gz)
+Profiler 原始归档

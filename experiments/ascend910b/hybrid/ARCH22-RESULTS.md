@@ -15,17 +15,15 @@ B0 运行 `b0-eager.9kUD0U`：`b0-arch22/` 保存原始响应、启动清单、�
 
 P 单层：`paged-w4.log` 记录全命中、重复、112/120 唯一专家、真实第二层失效和部分字段失败重试。`paged-w4-screen.log` 是调参集的单次、同步、未控制热身的算子回放，含主机排序、逐波拷贝、计算和返回，不含完整请求链。C8 34 个 miss / 204 次提交，约 45.0 vs 26.6 ms；C16 55 个 miss / 330 次，约 72.9 vs 21.6 ms。未满足 2.3 的独立三臂矩阵；未测正式 C8/C16、图、MTP 或净 HBM。机器已恢复无 NPU 服务进程。
 
-
 ## W8/W4 prefill-decode triage · 2026-12-08
 
-在同一镜像 digest、同一 1024-token 输入、greedy 解码和 eager 模式下，W8 与 W4 都复现了上一轮的现象：第一个 token 为 `40`，后续 decode 产生重复/乱码 token；W8 的普通请求输出从第二 token 起为 `220`，W4 也为 `220`。短题同样异常，因此问题不能归因于 W4 权重格式。W8 采用 `ModelSlimW8A8Int8MoE`，专家权重为 INT8，`w13_weight`/`w2_weight` 的物理 format 为 29，scale 为 BF16；W8 每层专家 INT8 矩阵合计约 768 MiB（约 3 MiB/专家，另有 BF16 scale），W4 每专家六字段合计约 1.53 MiB。两次加载日志的 `available_gpu_mem` 均为 13.85 GB。两者复现相同输出异常，说明 W4 格式不是该异常的充分解释。
+在同一镜像 digest、同一 1024-token 输入、greedy 解码和 eager 模式下，W8 与 W4 都复现了此前的现象：第一个 token 为 `40`，后续 decode 产生重复/乱码 token；W8 的普通请求输出从第二 token 起为 `220`，W4 也为 `220`。短题同样异常，因此问题不能归因于 W4 权重格式。W8 采用 `ModelSlimW8A8Int8MoE`，专家权重为 INT8，`w13_weight`/`w2_weight` 的物理 format 为 29，scale 为 BF16；W8 每层专家 INT8 矩阵合计约 768 MiB（约 3 MiB/专家，另有 BF16 scale），W4 每专家六字段合计约 1.53 MiB。两次加载日志的 `available_gpu_mem` 均为 13.85 GB。两者复现相同输出异常，说明 W4 格式不是该异常的充分解释。
 
 将第一个 prefill token `40` 拼回同一输入后，W8 和 W4 的一步 prefill 都得到归档 vLLM C4 的第二 token `4021`（` cannot`）。这把首次分歧定位在 **prefill 后的增量 decode 状态路径**，不是专家权重本身或首个 prefill logits。
 
 进一步在 910B 上对照 `chunk_gated_delta_rule`（prefill）与镜像当前的 NPU `fused_sigmoid_gating_delta_rule_update_decode_npu`（decode）：直接传递状态时输出相对误差约 `1.366`，把状态最后两个轴转置后降到 `0.00391`，状态误差从 `0.383` 降到 `0.00302`。当前 SGLang 的 Ascend GDN backend 为 `temporal` 分配 `[layers, slots, HV, V, K]`，prefill chunk kernel按该布局写回；decode 优化 kernel 的地址计算按 `[HV, K, V]` 读取。现有 backend 直接把同一 state 传给 decode，未做轴变换。这是目前最强的底层根因证据。
 
 本次证据不能直接证明生产修复应在每步原地 transpose。下一步应在单请求、W8/W4 各一组上做最小实验分支：在 decode 调用前将 state 视图/拷贝适配为 decode kernel 布局，并在 kernel 返回后转回存储布局；同时记录首 logits、第二 token、短题输出和单步延迟。若精度恢复，再用 4/8 并发和图捕获逐项验证性能；若不恢复，再检查 chunk kernel 的 state 写回轴及 BF16/FP32 转换。
-
 
 ## Ascend GDN state-layout 修复验证 · 2026-12-08
 

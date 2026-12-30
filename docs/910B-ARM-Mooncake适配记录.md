@@ -4,7 +4,7 @@
 
 ## 环境
 
-- 主机：arm-lab / arm-lab.invalid
+- 主机：ARM / HOST
 - CPU：Kunpeng 920，32 核，aarch64
 - NPU：Ascend 910B4-1，宿主机物理设备 3，容器逻辑设备 0
 - CANN：9.2.1（镜像）
@@ -27,11 +27,11 @@
 
 ### 先核对环境
 
-宿主机以 armuser 身份运行 CANNBot 检查，CANN 9.0.0 及 OPP 目录存在。`sudo` 下变量缺失不能证明工具包未安装。容器中架构探测返回 2201，OPP 指向 9.2.1。执行 NPU 张量加法并读取进程映射，确认 `libascendcl.so` 来自容器的 `cann-9.2.1/aarch64-linux/lib64`，`libascend_hal.so` 来自宿主机驱动。未见两套工具包混用。`batch_invariant` 库路径检查有警告，未观察到该库加载失败导致请求中断。没有改动宿主机。
+宿主机以 USER 身份运行 CANNBot 检查，CANN 9.0.0 及 OPP 目录存在。`sudo` 下变量缺失不能证明工具包未安装。容器中架构探测返回 2201，OPP 指向 9.2.1。执行 NPU 张量加法并读取进程映射，确认 `libascendcl.so` 来自容器的 `cann-9.2.1/aarch64-linux/lib64`，`libascend_hal.so` 来自宿主机驱动。未见两套工具包混用。`batch_invariant` 库路径检查有警告，未观察到该库加载失败导致请求中断。没有改动宿主机。
 
 ### 再核对请求和代码
 
-服务器目录：`/home/armuser/workspace/kv-mooncake-910b/arm-smoke/`。下表取各目录 `128/follow-end.txt` 与 `128/follow-0.txt` 中 `prompt_tokens_by_source_total` 的差值，扣除了预热和首问。每组续问输入为 12 × 8,576 = 102,912 token，显存直接命中均为零。
+服务器目录：`$KV_ROOT/arm-smoke/`。下表取各目录 `128/follow-end.txt` 与 `128/follow-0.txt` 中 `prompt_tokens_by_source_total` 的差值，扣除了预热和首问。每组续问输入为 12 × 8,576 = 102,912 token，显存直接命中均为零。
 
 | 目录 | 配置 | 外部恢复 | 本地计算 | 停服起始行 → EngineDeadError 行 |
 |---|---|---:|---:|---|
@@ -52,8 +52,6 @@
 联合复测 `GMS-cy5_8uly`：24/24 正确，健康检查通过，无 OOM，图重放启用，续问外部恢复 86,400 token。`server.log` 第 5129 行开始停服，进入 drain，约 1 秒后进程管理器停止，不再强杀。第 5140 行客户端清理完成，第 5148 行仍有 `EngineDeadError`，退出时还有一个信号量清理警告。容器已退出，设备 3 无残留进程。
 
 后续以停服前检查和日志时序区分运行故障与退出告警，保留完整异常。若停服前出现同类错误、请求失败或健康检查失败，须按运行故障重新排查。若必须消除退出告警，建议在独立镜像中验证让输出处理任务先停止等待、再关闭引擎的改动，并测试有在途请求时的退出和真实异常传播，避免屏蔽运行期错误。本轮未修改 vLLM 源码。
-
-排查依据：`./AGENTS.md` 及 `~/.codex/skills/` 下的 `ascendc-env-check/SKILL.md`、`npu-arch/SKILL.md`、`ascendc-runtime-debug/SKILL.md`。
 
 ## 约束
 

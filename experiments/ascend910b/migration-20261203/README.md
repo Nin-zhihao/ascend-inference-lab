@@ -1,12 +1,12 @@
 # Strata / vLLM Ascend migration runbook (2026-12-03)
 
-Target: `labuser@x86-lab.invalid` (`x86-lab`), one Ascend 910B (arch22), 64 GiB HBM.
-Source: `arm-lab.invalid` (`armuser@arm-lab.invalid`), used only as a read-only evidence source.
+Target: `HOST` (`x86`), one Ascend 910B (arch22), 64 GiB HBM.
+Source: `HOST` (`HOST`), used only as a read-only evidence source.
 
 ## Migration gates
 
 1. Freeze the new host using the amd64 vLLM Ascend 0.30 image digest recorded in `manifest.json`.
-2. Preserve existing containers and model directories; build an independent migration root under `/home/labuser/workspace/strata-910b-migration-20261203`.
+2. Preserve existing containers and model directories; build an independent migration root under `$HOME/workspace/strata-910b-migration-20261203`.
 3. Reuse and hash-verify the existing W4 and W8 shards. Copy only W4 metadata that differs from the frozen source.
 4. Transfer the archived Strata evidence and source overlay with a compressed SSH relay. Do not forward credentials or alter the old production service.
 5. Run a native NPU smoke test, then a stock vLLM baseline, then the Strata candidate. Capture both eager and graph+MTP2 profiles. The graph capture set must include the full target/draft union for every concurrency tested.

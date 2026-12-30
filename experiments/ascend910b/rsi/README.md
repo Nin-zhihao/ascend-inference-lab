@@ -80,7 +80,7 @@ python -m unittest rsi.test_protection rsi.test_review -v
 
 `load_sglang_cell(directory, mode)` 读取 `w8_service_cell.py` 保存的 `manifest.json` 和 `summary.json`。该客户端根据已提交的 token ID 计时，包括无可打印文本的 token。`committed_tok_s` 是整个窗口内成功提交的 ID 数除以墙钟时间，不是 `steady_decode.tok_s`。延迟只保存原有 P95，错误数为 `attempted - ok`。没有观测到要求的并发、图模式不符或关键计数缺失时拒绝比较。
 
-`python -m unittest rsi.test_services -v` 使用[历史 Graph 快筛样本](../hybrid/w8-55217/evidence/v2-dec11-qualification/graph-primary-pair.tESz0V/)核对映射，并离线重放下方已封存的实机结果。历史 C8 实际达到八行，C16 只观测到十五行和五行，不能作为 C16 结果。
+`python -m unittest rsi.test_services -v` 使用历史 Graph 快筛样本核对映射，并离线重放下方已封存的实机结果。历史 C8 实际达到八行，C16 只观测到十五行和五行，不能作为 C16 结果。
 
 ### Graph C8 单轮快筛
 
@@ -88,7 +88,7 @@ python -m unittest rsi.test_protection rsi.test_review -v
 
 远端 `audit_service_stream.py` 从 `cell/requests.jsonl` 和 `cell/server-window.log` 复算指标、输出摘要及解码图步数。离线复核先用 `EvidenceBundle.restore(require_baseline=True)` 检查封存摘要，再用 `load_graph_baseline(bundle.path)` 核对身份、退出状态和审计值。`provenance.json` 记录远端原件位置和摘要，本地只保存筛选后的字段，未归档请求正文、完整日志和稳态分段统计。
 
-[本轮实测](evidence/sglang-graph-c8/run-20261226T082616Z-f8602fd4/normalized.json)在 142.063 秒内完成 40/40 条请求，提交 40,960 个输出 token，吞吐 288.32 token/s。P95 首 token 延迟 8.049 秒、每个后续 token 耗时 26.048 毫秒、端到端延迟 32.232 秒。5,120 个解码步骤均为 C8 Graph，不代表预填充也使用图。93 次设备采样健康均为 OK，最高 68°C。逐条输出摘要与同输入的历史基线 40/40 一致。历史容器未配置相同的绑核限制；本轮 `scope=quick` 仅验证服务和指标链路，不证明候选正确性或性能提升。
+本轮实测在 142.063 秒内完成 40/40 条请求，提交 40,960 个输出 token，吞吐 288.32 token/s。P95 首 token 延迟 8.049 秒、每个后续 token 耗时 26.048 毫秒、端到端延迟 32.232 秒。5,120 个解码步骤均为 C8 Graph，不代表预填充也使用图。93 次设备采样健康均为 OK，最高 68°C。逐条输出摘要与同输入的历史基线 40/40 一致。历史容器未配置相同的绑核限制；本轮 `scope=quick` 仅验证服务和指标链路，不证明候选正确性或性能提升。
 
 ### vLLM-Ascend 与性能诊断
 
@@ -110,11 +110,11 @@ python -m unittest rsi.test_protection rsi.test_review -v
 taskset -c 0-7,12-31 python3 -I rsi/worker_remote.py
 ```
 
-通过可信 stdin 传输时等价入口为 `taskset -c 0-7,12-31 python3 -I -`。不追加 Graph 参数，不在连接中断后重发。启动等待最多 600 秒，单个固定输入最多生成 4 个 token，请求超时 180 秒。记录输出 `evidence_dir`；在 `/home/labuser/workspace/strata-w8-55217/rsi-smoke/<run_id>/` 检查 `result.json` 的 `smoke_passed`、`retries=0`、`human_recovery_required=false`、`response.json` 非空输出、`container.json` 的 `exited`、锁已释放。复查空卡和同一启动内核日志。任一条件不满足转入人工复核，不能把单次连通性测试当作候选正确性验收。
+通过可信 stdin 传输时等价入口为 `taskset -c 0-7,12-31 python3 -I -`。不追加 Graph 参数，不在连接中断后重发。启动等待最多 600 秒，单个固定输入最多生成 4 个 token，请求超时 180 秒。记录输出 `evidence_dir`；在 `$HOME/workspace/strata-w8-55217/rsi-smoke/<run_id>/` 检查 `result.json` 的 `smoke_passed`、`retries=0`、`human_recovery_required=false`、`response.json` 非空输出、`container.json` 的 `exited`、锁已释放。复查空卡和同一启动内核日志。任一条件不满足转入人工复核，不能把单次连通性测试当作候选正确性验收。
 
 ### Graph C8 单次复验
 
-在 `experiments/ascend910b` 下运行 `python -m unittest rsi.test_services.ServiceTests.test_real_smoke_replays_without_promotion_or_baseline_replacement` 可离线复核[本轮裁决](evidence/sglang-graph-c8/smoke-6.3-20261228T012746Z/decision.json)。[索引](evidence/sglang-graph-c8/smoke-6.3-20261228T012746Z/index.json)关联冻结基线，子目录按远端运行编号保存筛选后的请求、监控和命令；完整原始流和日志留在 `provenance.json` 指向的远端目录，离线回放不重新下载原始日志。
+在 `experiments/ascend910b` 下运行 `python -m unittest rsi.test_services.ServiceTests.test_real_smoke_replays_without_promotion_or_baseline_replacement` 可离线复核本轮裁决。索引关联冻结基线，子目录按远端运行编号保存筛选后的请求、监控和命令；完整原始流和日志留在 `provenance.json` 指向的远端目录，离线回放不重新下载原始日志。
 
 本轮在 `baseline-ready` 后进入 `smoke-running`，通过 `IterationState.dispatch` 在调用固定 `graph-c8` worker 前预留唯一一次预算。worker 审计请求流并校验冻结的输出集合摘要；不一致即停止，保留租约待人工复核。成功后由操作者收集证据，`rsi.smoke.seal_smoke` 逐条核对输出摘要及设备记录并封存，`replay_smoke` 从索引复核。`smoke-verified` 是终态，不能晋级或充当基线。该检查只覆盖固定负载的输出一致性，不替代候选构建、logits、路由、状态检查或配对性能验收。
 
@@ -125,8 +125,8 @@ taskset -c 0-7,12-31 python3 -I rsi/worker_remote.py
 3. 用 `docker inspect` 只读核对本轮容器已退出，核实锁的持有进程已结束。检查 `npu-smi info` 空卡、健康 `OK`、温度已回落，排除设备错误和新增硬件告警。温控触发后先排查风道和散热，不能只看单次降温。
 4. 失败时保留锁与原始证据。由操作者确认原因已排除、授权处置遗留锁后，再批准使用新 run ID 的独立实验。不得自动重试、覆盖旧目录或操作无关容器。
 
-已执行 smoke：run-20261226T071531Z-3bb0eeb2，服务健康检查通过，输出 4 token，容器与进程 affinity 均为 0-7,12-31，结束温度 46°C。远端证据目录为 /home/labuser/workspace/strata-w8-55217/rsi-smoke/run-20261226T071531Z-3bb0eeb2。该结果只证明服务可启动并返回非空输出，不构成正确性或性能结论。首次 worker 版本误解析空响应体的 HTTP 200 健康响应而停止，失败证据保留在独立 run 目录中，修复后重跑通过。
+已执行 smoke：run-20261226T071531Z-3bb0eeb2，服务健康检查通过，输出 4 token，容器与进程 affinity 均为 0-7,12-31，结束温度 46°C。远端证据目录为 $HOME/workspace/strata-w8-55217/rsi-smoke/run-20261226T071531Z-3bb0eeb2。该结果只证明服务可启动并返回非空输出，不构成正确性或性能结论。首次 worker 版本误解析空响应体的 HTTP 200 健康响应而停止，失败证据保留在独立 run 目录中，修复后重跑通过。
 
-`worker_remote.py --probe-only <已知的 smoke 容器名>` 只读检查已有容器，不重启服务，也不产生基准结果。探针在 `x86-lab` 核对到 `910B4-1`、驱动 `26.0.rc1`、固件 `7.7.0.10.220`，宿主及容器的 CANN 和 OPP 分别为 `9.0.0`。固件需通过 `sudo -n npu-smi info -t board` 读取，`NA` 不可接受。镜像使用固定仓库摘要，源码身份对容器内 `python/sglang` 下的 Python、C++、头文件和共享库按相对路径及内容计算摘要，不是 Git 提交号。
+`worker_remote.py --probe-only <已知的 smoke 容器名>` 只读检查已有容器，不重启服务，也不产生基准结果。探针在 `x86` 核对到 `910B4-1`、驱动 `26.0.rc1`、固件 `7.7.0.10.220`，宿主及容器的 CANN 和 OPP 分别为 `9.0.0`。固件需通过 `sudo -n npu-smi info -t board` 读取，`NA` 不可接受。镜像使用固定仓库摘要，源码身份对容器内 `python/sglang` 下的 Python、C++、头文件和共享库按相对路径及内容计算摘要，不是 Git 提交号。
 
 新 smoke 在生成请求前校验 `FROZEN_RUNTIME` 并保存 `fingerprint.json`。任一字段不可读、缺失或漂移时禁止进入测量。不得用本次候选的探针结果自动刷新参考值。这只覆盖运行栈，正式比较还需要模型内容、启动配置、负载和正确性合同。历史 smoke 没有该门禁，不能追认。

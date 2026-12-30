@@ -8,12 +8,12 @@
 
 |证据|范围与结论|本次用途|
 |---|---|---|
-|Windows dev-doc 中 qwen36-35b-w8a8-20261017/final/35BW8_REPORT.md|x86、用户 labuser，非当前 ARM 机；30 格/930 请求，MTP2+图模式|协议参考，不能当目标机性能基线|
+|Windows dev-doc 中 qwen36-35b-w8a8-20261017/final/35BW8_REPORT.md|x86、用户 USER，非当前 ARM 机；30 格/930 请求，MTP2+图模式|协议参考，不能当目标机性能基线|
 |dev-doc 中 qwen36-35b-w4a8-20261019/双方案对比_REPORT.md|x86；权重 38.0211→23.3336 GiB，KV 13.90→28.58 GiB，设备采样峰值反而 58125→58533 MiB|证明必须区分权重、KV 与设备总量；W4 速度非必然更快|
 |dev-doc 中 qwen36-35b-kv32-20261023/PROGRESS.md|严格十进制 32 GB 与 32 GiB 不同；部分终态未确认|不继承“已达到32GB”结论，也不把32GB设为本次硬指标|
 |dev-doc 中 qwen38-concurrency-20261015/实验协议.md 与 concurrency-matrix.csv|旧引擎的稠密27B；32K输入/1K输出时，客户端C16，W8A8服务端running采样峰仅6|沿用输入档位和usage审计；客户端在途、running和实际decode批分别采集|
-|arm-lab.invalid 的 /home/armuser/qwen-matrix-20261027|当前 ARM 单卡、v0.23.0.post1、35B W8A8、MTP2、图捕获[3]；50格/1500图文请求完成审计|同机历史参考，仍需在0.30重测|
-|arm-lab.invalid 的 /home/armuser/graph-ab-35b-20261028|A捕获[3]，B捕获[3,6,9,12,15,18,21,24]；五路同步/错峰、两阶段图文|防止把图覆盖、客户端积压或输出策略的收益归因于专家缓存|
+|HOST 的 $HOME/qwen-matrix-20261027|当前 ARM 单卡、v0.23.0.post1、35B W8A8、MTP2、图捕获[3]；50格/1500图文请求完成审计|同机历史参考，仍需在0.30重测|
+|HOST 的 $HOME/graph-ab-35b-20261028|A捕获[3]，B捕获[3,6,9,12,15,18,21,24]；五路同步/错峰、两阶段图文|防止把图覆盖、客户端积压或输出策略的收益归因于专家缓存|
 
 ARM 历史35B对角线每格30请求：
 
@@ -32,11 +32,10 @@ ARM 历史35B对角线每格30请求：
 ### 可核验证据入口
 
 - 本地根：legacy-docs/development/dev-doc；ARM镜像副本：legacy-docs/vlm-image-relay/performance-matrix-20261027、graph-ab-35b-20261028。
-- 远端根：ssh arm-lab.invalid（与arm-lab同机）的 /home/armuser/qwen-matrix-20261027、/home/armuser/graph-ab-35b-20261028、/home/armuser/real-flight-replay-20261028。
+
 - ARM README SHA256：1d75d98b3ffc9989bf3dc44eb19023594b460f30459e291c295d1cc4e6b19dd6；matrix-results.csv：f2f2e5d168e458f15788bc2cd88f81399d1c1552a1e5eaabfc243307e8211f4b；audit.json：be3b5005760bfc4c286cbe781855b443ff0d4326608b3920cf4f78f27c276383。
 - 35B config SHA256：93a4693fa9d8392fbfccd4b3c9873f4bfdcb14fdede978b123d07d19675efe99；权重索引：375cade0403985c0d95be2225cde65e6c71770734254345de1d918e9c68da038。索引相同不替代各分片完整哈希，正式冻结补齐。
 - x86 W8报告 SHA256：48b44cf3b75da23462748e7d7083ff5b9adec0ce2e359cc9d0032dbee207c24d；W4报告：1e5f5fa941372d38c64f0c587ce89dad5642e51400befe95e2a802e69617c677。
-- 查阅规范：./.agents/skills/openspec-explore/SKILL.md、./openspec/config.yaml、legacy-docs/AGENTS.md（历史资料目录规则）、~/.codex/skills/ops-precision-standard/SKILL.md；此前查阅的npu-arch、ascendc-docs-search、CANNBot runtime_migration/model-infer-profiling见下文参考。
 
 ## Goals / Non-Goals
 
@@ -49,7 +48,7 @@ ARM 历史35B对角线每格30请求：
 ### 1. 固定目标栈，先重建基线
 
 - 镜像 quay.io/ascend/vllm-ascend:v0.30.0，digest sha256:28351d337b7f9367073344240fa4e28d99794d549d577eaf317689950064150a；执行前重核实际镜像与源码。记录arm64子manifest及内置依赖，宿主26.0.rc1驱动与镜像CANN9.2.1配套是E0门禁，不默认升级主机。
-- 目标checkpoint为 /home/armuser/.cache/modelscope/models/Eco-Tech--Qwen3.6-35B-A3B-w8a8/snapshots/master；40层×256专家、top-k8、H2048/I512；目标专家W8A8_DYNAMIC，MTP专家BF16。
+- 目标checkpoint为 $HOME/.cache/modelscope/models/Eco-Tech--Qwen3.6-35B-A3B-w8a8/snapshots/master；40层×256专家、top-k8、H2048/I512；目标专家W8A8_DYNAMIC，MTP专家BF16。
 - 单卡TP=DP=1，MRV2 eager为技术基线；MTP和prefix cache关闭，固定同一dtype及原生量化。性能正式矩阵 max_num_seqs=16、max_model_len=65536、batched_tokens=4096；E0/E1冒烟可先降至maxseq1/maxlen4096/batch512，但不得将其数据混入正式矩阵。
 - B0：未修改原版；B1：有补丁但offload关闭；B2：按需补载；B3：热点缓存；B4：有界预取。B1验证默认行为和开销，B0与候选使用同栈/权重/客户端/参数。
 - 原版按层CPU权重预取作为可选消融对照；先单独确认该checkpoint、eager及NZ路径能运行，不与专家缓存叠加。它不替代全驻留B0。
@@ -139,7 +138,6 @@ E0只读冻结/驱动配套/维护窗口与恢复方案 → E1原版模型与单
 - 官方profiler：https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/profiler/torch_npu_profiler.py
 - CANNBot runtime边界：https://github.com/hicann/cannbot-skills/blob/master/runtime/runtime_migration/SKILL.md
 - CANNBot采集：https://github.com/hicann/cannbot-skills/blob/master/model/model-infer-profiling/SKILL.md
-- CANNBot架构：~/.codex/skills/npu-arch/SKILL.md；官方GroupedMatmul：https://github.com/Ascend/op-plugin/blob/master/docs/zh/custom_APIs/torch_npu/torch_npu-npu_grouped_matmul.md
 
 ## Open Questions
 

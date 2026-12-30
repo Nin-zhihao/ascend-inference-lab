@@ -5,8 +5,8 @@
 ## 版本与实物
 
 - 12 月 4 日核对 GitHub 默认分支 `main` 的 HEAD 与最新正式发布 `v0.2.25` 的 peeled tag，均为 `781d7d55abe30e99eb9394a8601f68536cf99f6c`。发布版的 Qwen 引擎为 0.1.73。旧冻结提交 `13eedf552417a6a791a7d13c6597e24300ee3a09` 到该 HEAD 的 GitHub Compare 为 ahead 3806；提交数包括其他模型、前端等。源码主体移入 `engine/`。本地 `Strata` 保留旧工作树，新增 `research/upstream-20261204` 引用。完整 fetch 遇到 early EOF，后以浅取获取新提交；两个端点可比，完整中间历史未同步。
-- 910B 实物取自 `x86-lab` 的 `project/round2/routing-242-src`。`binding.py` SHA256 以 `3d519722` 开头，`storage.py` 以 `76a5dc74` 开头，与冻结候选吻合。另有仅用于分段图诊断的 `piecewise-246-src`，比较算法前必须标注使用哪个 overlay。
-- 12 月 4 日同 checkpoint、8 GiB KV 预算、1024/32 短测：C8 原版 eager / 112 槽 eager 为 50.11 / 19.16 输出 token/s；就绪整卡 HBM 分别 34865 / 24873 MiB，差 9992 MiB。原版 graph+MTP2 的 C8 为 199.70。C4/C8/C16 候选与原版 eager 的文本匹配为 1/4、3/8、3/16。各档仅一轮，自然组批，缺少 stock 重复对照；同一根因以及正式净非 KV 峰值均待验证。[迁移原始报告](migration-20261203/VALIDATION-REPORT-20261204.json)
+- 910B 实物取自 `x86` 的 `project/round2/routing-242-src`。`binding.py` SHA256 以 `3d519722` 开头，`storage.py` 以 `76a5dc74` 开头，与冻结候选吻合。另有仅用于分段图诊断的 `piecewise-246-src`，比较算法前必须标注使用哪个 overlay。
+- 12 月 4 日同 checkpoint、8 GiB KV 预算、1024/32 短测：C8 原版 eager / 112 槽 eager 为 50.11 / 19.16 输出 token/s；就绪整卡 HBM 分别 34865 / 24873 MiB，差 9992 MiB。原版 graph+MTP2 的 C8 为 199.70。C4/C8/C16 候选与原版 eager 的文本匹配为 1/4、3/8、3/16。各档仅一轮，自然组批，缺少 stock 重复对照；同一根因以及正式净非 KV 峰值均待验证。迁移原始报告
 
 ## 源码对照与投资顺序
 
@@ -26,7 +26,7 @@
 |---|---|---|
 | P0 定位第一个分歧 | 固定镜像、权重、种子、冻结混合语料与输出长度。先 C4，后 C8/C16；同一配置重复 stock↔stock、candidate↔candidate，再交叉复跑 stock↔candidate。记录每步 request→batch row、token/position、prefill 切分、调度顺序。对首个不一致前缀做 teacher forcing，比较同输入下 logits/top1/前两名间距、40 层有序 Top-K/权重、物理槽反查、分组行序、MoE 输出以及 GDN/KV。交付逐步差异表、可回放最小样本和相同调度的对照。 | 原版自比有波动时先量化组批噪声；固定前缀与布局仍出现候选特有分歧才归因于迁移实现。定位到行置换、槽代次、权重布局或消费顺序时先修该处并回归，满足原 G0/G1 后进入收益评估。旧机分段图与新机 eager 的输出分歧不能视为同一故障。 |
 | P1 拆解关键路径（可与 P0 离线并行） | 用冻结 trace 单独标记 prefill/mixed/decode、请求数、逐层唯一专家与 miss；对账 `miss×物理字节`、fallback 流量、ACL 调用数。上板用短采样窗口分解路由 D2H、CPU 列表/规划、staging、DMA、等待、GMM 和 combine；同时采 CPU 单调时钟与设备事件。交付 C4/C8/C16 时间表、每层 H2D 账和未解释时间。 | 用整步墙钟和未隐藏等待给后续实验排次序。历史流量、累计 DMA 或命中率单独不能证明吞吐收益。 |
-| P2 精确搬运与映射消融 | 同一 trace、112 槽、相同 W4 字段与原生算子，依次测 A 现版、B 只批量 miss、C 只设备命中规划、D 两者组合。先单层包含全命中、全漏、重复 ID、超槽、跨层、空组、失败重试和同槽在途重用，再跑整模。保存每个字段物理 hash、logical→slot→row 回译和事件序。异步原型必须有 copy-ready/compute-consumed 两侧依赖。 | 零丢专家、零重复消费、字节可核对。只有独立重复的关键路径改善且未破坏正确性才保留；若设备去重本身引入同步或比原版慢，保留主机规划。上一轮 pinned staging 91.02 ms 对同步 17.76 ms，不重复相同设计。[搬运探针](round2/W4-COPY-LIFECYCLE.md) |
+| P2 精确搬运与映射消融 | 同一 trace、112 槽、相同 W4 字段与原生算子，依次测 A 现版、B 只批量 miss、C 只设备命中规划、D 两者组合。先单层包含全命中、全漏、重复 ID、超槽、跨层、空组、失败重试和同槽在途重用，再跑整模。保存每个字段物理 hash、logical→slot→row 回译和事件序。异步原型必须有 copy-ready/compute-consumed 两侧依赖。 | 零丢专家、零重复消费、字节可核对。只有独立重复的关键路径改善且未破坏正确性才保留；若设备去重本身引入同步或比原版慢，保留主机规划。此前 pinned staging 91.02 ms 对同步 17.76 ms，不重复相同设计。[搬运探针](round2/W4-COPY-LIFECYCLE.md) |
 | P3 超槽流量、预算与预测 | 对共享回退池按来源分账，比较精确 H2D 与从已驻留槽 D2D 补入同一逻辑池的混合方案；包括 D2D 发起数、覆盖冲突和旧层失效。再以相同总物理槽字节、层最小保底和独立训练/测评轨迹做预算分配，对照均匀 LRU。预测独立消融，记录有用且按时、过期、误取、额外字节、CPU 成本及对真实需求的影响。 | 优先改善 prefill 尾延迟。从离线无净收益的策略直接退出；估算可隐藏时间超过新增 CPU、DMA 和争抢且实板复核才开启有界预取。历史 ready/cold 双组方案长 prefill 约慢 2.9 倍，不默认拆组。[旧槽策略](round2/ROUTE-REPLAY.md) · [拆组结果](round2/W4-READY-COLD.md) · [预测证据](round2/ROUTER-SHADOW.md) |
 | P4 图、MTP 和正式复验 | 沿用 OpenSpec 5.2–5.5。先原版/候选 × eager/PIECEWISE、MTP 关，再以相同 checkpoint 检查候选 MTP1/2、接受/拒绝与状态回滚。C4/MTP2 target 为 3/6/9/12，另并入 draft 1..4；C16 并入 1..16 与 3..48 的三倍数。逐档保存 target 与 draft 实际 exact/padded/eager 分派、replay 和提交 token。通过后按原定义跑三轮 AB/BA、M1 等 KV 与 M2 等 HBM。 | 用原 G2 的净非 KV 运行峰值 ≥20% 且 ≥8 GiB；G3 至少两主格含 C8 吞吐 ≥10% 提升，并满足原尾延迟与其余主格条件。走容量路线按 G4 在基线 C4 延迟包络下同时达到 ≥1.5 倍和 ≥8 并发。保持 G1/G5/G6 及整体公式；失败分支记录 FAIL/NOT_RUN。 |
 

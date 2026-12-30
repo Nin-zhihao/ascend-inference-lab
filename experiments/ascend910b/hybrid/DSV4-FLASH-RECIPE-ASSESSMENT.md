@@ -8,18 +8,18 @@
 
 ## 按执行阶段看实现
 
-| 环节 | 固定版本的实现 | 对我们的意义 |
+| 环节 | 固定版本的实现 | 适用性 |
 |---|---|---|
 | Decode 冷热分工 | 43 层，每层 256 个路由专家、每 token top-6、另有共享专家。NPU 做 attention、router、共享和默认 32 个常驻专家；其余 224 个的权重常驻主机 DDR，命中冷专家时 CPU 做 GEMV，回传激活贡献再合并。 | 解码缺失不要求 H2D 搬整份专家；对照的是搬激活及结果 + CPU 读 DDR 与计算，和当前搬权重后在 NPU 计算之间的成本差。 |
 | CPU 算子 | llama.cpp/ggml 新增 MXFP4 × Q8_0 点积：每 32 个权重 16 字节码 + 1 字节指数 scale。权重从原生格式转 GGUF 需重排 nibble，逐元素可校验；激活在线量化。优化内核用 NEON 查表和 SDOT，另有标量回退，不能拿标量回退代表配方的鲲鹏性能。 | Qwen `output-v3` 是 ModelSlim W4A8，不是 MXFP4。现成 K 路的 AVX2 BF16 只能验证回调与调度，不能冒充 W4 等算术。 |
 | 长 prefill | 默认流式门槛是本批/块 512 token。逐层把全部专家在 NPU 上计算，使用预分配的整层槽，不必把 43 层全驻留。`KT_MXFP4_GGUF_DEDUP=1` 与 CPU 复用同一组 mmap 文件页。`KT_MXFP4_DEPOOL=1` 省去主机完整 W8A8 专家池。 | 作者报告 4096 输入时约 137 s（原混合路径）→14 s（流式）；每请求扫描专家仍有约 15 s 固定开销，不宜套到短 prefill 或视为 decode 加速。 |
-| 设备侧格式转换 | `mxfp4_fused_kernel.cpp` 解码 MXFP4，产生 INT8 与输出通道 scale；`mxfp4_fused_op.py` 再分块 `npu_format_cast(..., 29)` 获得 FRACTAL_NZ。指南以 `dav-c220` 构建 `libmxfp4fused.so`。源码没有用单个 MXFP4 原生矩阵乘取代 W8A8 专家。 | 910B 可处理该存储格式并转成整数专家；并不要求或证明其原生支持 MXFP4/MXFP8 矩阵乘。我们已有 W4 NZ 与原生 GMM，第一优先级不是移植此转换器。 |
+| 设备侧格式转换 | `mxfp4_fused_kernel.cpp` 解码 MXFP4，产生 INT8 与输出通道 scale；`mxfp4_fused_op.py` 再分块 `npu_format_cast(..., 29)` 获得 FRACTAL_NZ。指南以 `dav-c220` 构建 `libmxfp4fused.so`。源码没有用单个 MXFP4 原生矩阵乘取代 W8A8 专家。 | 910B 可处理该存储格式并转成整数专家；并不要求或证明其原生支持 MXFP4/MXFP8 矩阵乘。已有 W4 NZ 与原生 GMM，第一优先级不是移植此转换器。 |
 | 热集合 | `sglang/0003` 在流式 prefill 的每层用 `bincount` 统计路由，选 top-32；depool 路径把刚转换的热行和 scale 拷入固定 resident 槽，同时更新逻辑 ID 映射及 CPU/NPU mask。可选只看 prompt 尾部。不是每 decode token 换入一组权重；跨层预测与 H2D 预取在该版属于后续方向。 | 先离线用 Qwen 实际路由估算按层命中率，再测收益。多个请求共用常驻槽时要解决快照、事件、取消/回滚及 mask 一致性，不能直接去掉 C1 限制。 |
 | 图和异步 | KT 为 ACL host callback 配专用订阅/轮询线程。冷专家任务在侧流提交，与 NPU 常驻专家计算重叠，合并前等待。图开不等于 MTP 开。启动脚本的 profiling 开关可自动关闭图，须核对实际 replay。 | 分开测 CPU 专家执行耗时、可掩蔽时间、回调阻塞和同步后的整层墙钟。上游 A3 示例 `cpu_moe_wall≈18.3 ms/token`，估算 142 GB/s，相对带宽上限约 155 GB/s；不能假定本机内存带宽相同。 |
 
 ## 两台机器的条件
 
-| 条件 | 案例 910B 路径 | 新机 `labuser@x86-lab.invalid` | 旧机 `armuser@arm-lab` |
+| 条件 | 案例 910B 路径 | 新机 `HOST` | 旧机 `HOST` |
 |---|---|---|---|
 | NPU | 1×910B，64 GB HBM | 910B4-1，65536 MiB，本次采样未见 NPU 进程 | 910B4-1，65536 MiB；现有 vLLM 服务在用，采样整卡占用 58455 MiB |
 | CPU | aarch64、ARMv8.2-A、FP16/NEON dotprod；构建关闭 SVE/BF16/I8MM | i9-14900KF，x86_64、AVX2/AVX-VNNI，不能原样跑作者的 NEON 快路径 | K920、32 核、1 NUMA，实见 `asimdhp` 和 `asimddp`，满足 ISA；不能照搬作者 8 NUMA/128 线程设置 |

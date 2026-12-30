@@ -1,7 +1,5 @@
 # Ascend 950 硬件性能采集规范
 
-本说明依据 `references/cann-682/.agents/skills/model-infer-profiling/SKILL.md` 和 `model-infer-perf-breakdown` 规范整理，适用于当前 CANN 9.3.0.P257、torch-npu 2.10.0.post7、vLLM-Ascend 0.34.0rc1 环境。
-
 ## CANN profiling 路径
 
 当前服务是 vLLM-Ascend，不是仓库内置 `executor/utils/profiler_context.py` 的轻框架，因此走外部运行时 profiling 路径。容器内已提供与 CANN 匹配的工具：

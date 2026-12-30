@@ -1,6 +1,6 @@
 # 910B H2D and compute overlap — 2026-11-18
 
-Host arm-lab, 910B4-1/arch2201, PCI `0000:03:00.0`, CANN 9.2.1,
+Host ARM, 910B4-1/arch2201, PCI `0000:03:00.0`, CANN 9.2.1,
 driver 26.0.rc1, image/hash in `host-preflight.json`. The device and all 32
 available CPUs were on `node0`. Local placement is recorded in
 `probe-status.json`; remote NUMA is not applicable on this host.

@@ -13,7 +13,7 @@ python -m uv sync --project accuracy
 & accuracy/.venv/Scripts/python.exe -m accuracy.runner --profile smoke
 ```
 
-从 `mooncake` 目录执行。`--dry-run` 使用固定模拟日志，整体状态始终为 `INVALID`，不会连接远端或冻结基线。实机运行前先读 [CPU 异常与实验绑核](../../../../../docs/910B-CPU异常与实验绑核.md)。运行器通过 SSH 别名 `arm-lab.invalid` 使用卡 3，分阶段持有 `arm-board.lock`，仅启动和停止本轮的隔离容器。宿主任务和容器均限定为 `0-7,12-31`。
+从 `mooncake` 目录执行。`--dry-run` 使用固定模拟日志，整体状态始终为 `INVALID`，不会连接远端或冻结基线。实机运行前先读 [CPU 异常与实验绑核](../../../../../docs/910B-CPU异常与实验绑核.md)。运行器通过 SSH 别名 `HOST` 使用卡 3，分阶段持有 `arm-board.lock`，仅启动和停止本轮的隔离容器。宿主任务和容器均限定为 `0-7,12-31`。
 
 ## 数据与判定
 

@@ -31,5 +31,3 @@
 | A01 | 1 | 待测 | | | | | | | | | | | |
 
 吞吐按首个正式请求发出至末个结束的墙钟时间计算，分子分别为达标请求数、达标输出 tokens、达标输入加输出 tokens。失败耗时保留。TTFT 为首 token 延迟，E2E 为端到端耗时，TPOT 为每请求 (E2E − TTFT) / (输出长度 − 1)。小样本 P95 仅供观察，不报 P99。保留逐请求数据。分别汇总输出吞吐、TTFT、TPOT 矩阵，失败和未测不得填零。
-
-参考：[vLLM bench serve](https://docs.vllm.ai/en/latest/cli/bench/serve/)、[NVIDIA GenAI-Perf](https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/perf_analyzer/genai-perf/README.html)、仓库 references/cann-glm53/.agents/skills/model-infer-optimize/SKILL.md 阶段 0。

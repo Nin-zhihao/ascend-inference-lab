@@ -59,7 +59,6 @@
 | 65,536 | 2 | C | 36 | 14383.39 | 22.20 | 31.26 | 32644.92 | 63263 | 31.4% | 0 | 48.15% |
 | 131,072 | 1 | C | 24 | 14724.75 | 12.77 | 28.74 | 27765.19 | 63174 | 27.6% | 0 | 53.15% |
 
-
 ## 未通过核验的轮次
 
 全部计划轮次通过核验。
@@ -95,6 +94,6 @@ Profiler 在两次停止时均提示采集状态为 RECORD，解析数据可能�
 
 NPU 空闲状态核验 · 通过。
 
-逐轮有效性以 [coverage.csv](coverage.csv) 和 [runtime-audit.json](runtime-audit.json) 为准。[summary.csv](summary.csv) 同时保留此前 eager 历史数据。
+逐轮有效性以 coverage.csv 和 runtime-audit.json 为准。summary.csv 同时保留此前 eager 历史数据。
 
-[AISBench 原始结果和运行环境](evidence.tar.gz) · [独立 profiler 归档](profile.tar.gz)
+AISBench 原始结果和运行环境 · 独立 profiler 归档

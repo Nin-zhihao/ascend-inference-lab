@@ -2,9 +2,9 @@
 
 ## Completed
 
-- Target `x86-lab` connected as `labuser`; one Ascend 910B4-1, arch22, 64 GiB HBM, 910B driver retained.
-- No running target containers or NPU workloads were stopped. Old production host `arm-lab` was read-only throughout migration.
-- Independent root created at `/home/labuser/workspace/strata-910b-migration-20261203`.
+- Target `x86` connected as `USER`; one Ascend 910B4-1, arch22, 64 GiB HBM, 910B driver retained.
+- No running target containers or NPU workloads were stopped. Old production host `ARM` was read-only throughout migration.
+- Independent root created at `$HOME/workspace/strata-910b-migration-20261203`.
 - W4 canonical model built from existing target shards with frozen metadata restored. Six shard SHA256 values match `w4-output-v3-manifest.json`; the two differing metadata files now match the frozen hashes.
 - W8 canonical path points to the pre-existing exact target checkpoint; W8 shard manifest copied.
 - Strata project source, OpenSpec change, local evidence, round2 raw archives, reference vLLM Ascend checkout, manifests and graph capture calculator copied to the migration root. Historical caches and old 22 GiB evidence logs were intentionally excluded from the first transfer.

@@ -18,7 +18,7 @@
 
 **MTP2 的提速主要发生在解码阶段。** 图加卸载组和三项联合组分别从外部恢复 13,824 和 10,368 个 token，容器实际读取 88.47 和 179.75 MiB。联合组没有恢复更多历史，第一批甚至完全没有外部命中。该组续问预测 10,748 个 token，接受 6,913 个，接受率 64.3%，每次验证平均推进约 2.29 个 token。两组都记录到实际四路运行；联合组有 1,454 次未填充的 12 行 FULL 图记录（含预热和首问）。
 
-**结论边界：** 每个配置只有一轮 12 条续问，补测与联合组分时执行。两组启动参数中，主模型配置、设备缓存、捕图档位和推测解码一致，均有四路图重放。此次补齐了卸载的增量对照，仍未测长答仅开图，不能计算相对仅图的整体增幅或三项交互收益。下一轮见[长上下文测试方案](910B-KV卸载长上下文性能测试方案.md)。
+**结论边界：** 每个配置只有一轮 12 条续问，补测与联合组分时执行。两组启动参数中，主模型配置、设备缓存、捕图档位和推测解码一致，均有四路图重放。此次补齐了卸载的增量对照，仍未测长答仅开图，不能计算相对仅图的整体增幅或三项交互收益。后续见[长上下文测试方案](910B-KV卸载长上下文性能测试方案.md)。
 
 ## 128 token 短答
 
@@ -54,9 +54,9 @@
 
 ## 正确性、复现与恢复
 
-四组短答和三组长答共 84 条计时续问，全部返回对应的六位检索码。首问无检索码泄露，未发现跨会话串码、请求抢占、缓存写入失败或交换空间使用。图重放、MTP2 的预测及接受数、外部命中量均取自服务实际日志或阶段计数差。两个小预算诊断组单独保留，不计入主结果。此次只验证了任务级正确性，没有重做逐步 logits 对照，[上一轮的数值差异](910B-Mooncake分级卸载实验报告.md)仍未关闭。
+四组短答和三组长答共 84 条计时续问，全部返回对应的六位检索码。首问无检索码泄露，未发现跨会话串码、请求抢占、缓存写入失败或交换空间使用。图重放、MTP2 的预测及接受数、外部命中量均取自服务实际日志或阶段计数差。两个小预算诊断组单独保留，不计入主结果。此次只验证了任务级正确性，没有重做逐步 logits 对照，[此前的数值差异](910B-Mooncake分级卸载实验报告.md)仍未关闭。
 
-[运行说明与脚本](../experiments/ascend910b/kv-offload/mooncake/README.md) · [按组汇总](../experiments/ascend910b/kv-offload/mooncake/joint-summary.json) · [原始证据目录](../experiments/ascend910b/kv-offload/mooncake/evidence/) · [资源释放和队列恢复记录](../experiments/ascend910b/kv-offload/mooncake/evidence/mtp-restored.txt) · [补测后的队列恢复](../experiments/ascend910b/kv-offload/mooncake/evidence/gm-long-restored.txt)
+[运行说明与脚本](../experiments/ascend910b/kv-offload/mooncake/README.md) · [按组汇总](../experiments/ascend910b/kv-offload/mooncake/joint-summary.json) · 原始证据目录 · 资源释放和队列恢复记录 · 补测后的队列恢复
 
 | 输出长度 | 仅图 | 图加 MTP2 | 图加卸载 | 三项联合 |
 |---|---|---|---|---|
@@ -65,4 +65,4 @@
 
 诊断组为 `GM-e_9k44bg`（设备缓存 1,280 MiB，未做四路预热）和 `GMS-d4b86gn7`（主存池 2 GiB）。本轮使用镜像 `sha256:f886fd10bea4c5d91e1cfcced1598863b3a68a5b02118726cc43b171bc89acdc`。实验结束后确认板卡空闲，已重新启动 `combined-perf-20261215` 队列，原有磁盘缓存保留。
 
-依据：[开发规范](../AGENTS.md)、[AscendStore 使用指南](../references/vllm-ascend-v030/docs/source/user_guide/feature_guide/kv_cache_pool_ascend_store.md)、[混合缓存调度实现](../references/vllm-ascend-v030/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py)。
+依据：开发规范、AscendStore 使用指南、混合缓存调度实现。

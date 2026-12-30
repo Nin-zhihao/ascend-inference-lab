@@ -1,10 +1,10 @@
 # Qwen4-35B-A3B W4A8 在 Ascend 910B4-1 上的推理性能报告
 
-测试日期为 2026 年 12 月 10 日。主机为 `a2-lab`。
+测试日期为 2026 年 12 月 10 日。主机为 `A2`。
 
 ## 验证范围
 
-使用本机 ModelScope 缓存中的 `Eco-Tech/Qwen4-35B-A3B-w4a8` 和预装的 `quay.io/ascend/vllm-ascend:qwen4-35b-a3b`。权重索引引用 14 个分片，共 48,859,782,728 字节，逐个核对了文件长度与 safetensors 头部声明。服务只绑定 `127.0.0.1:18440`。`GET /health`、`GET /v1/models` 和 `POST /v1/chat/completions` 均返回 HTTP 200。聊天探针要求只回答 `17 + 25` 的结果，模型返回 `42` 并正常结束。
+使用本机 ModelScope 缓存中的 `Eco-Tech/Qwen4-35B-A3B-w4a8` 和预装的 `quay.io/ascend/vllm-ascend:qwen4-35b-a3b`。权重索引引用 14 个分片，共 48,859,782,728 字节，逐个核对了文件长度与 safetensors 头部声明。服务只绑定 `127.0.0.1:$PORT`。`GET /health`、`GET /v1/models` 和 `POST /v1/chat/completions` 均返回 HTTP 200。聊天探针要求只回答 `17 + 25` 的结果，模型返回 `42` 并正常结束。
 
 官方 Docker 示例使用两张卡，合设示例为 TP=2、图模式、最长上下文 140,000。服务器仅枚举到一张卡，本次实测为 **TP=1、eager、纯文本、最长上下文 2,048**，可用作这台机器的单卡基线。双卡、图模式、长上下文、工具调用、多模态和任务集精度均未实测。参考[部署指南](https://docs.vllm.ai/projects/ascend/zh-cn/latest/tutorials/models/Qwen4-35B-A3B.html#41-docker)。
 
@@ -56,6 +56,6 @@
 | TextGatedResidual | 1,296 | 57.82 | 18.08% |
 | GroupedMatmul | 640 | 37.05 | 11.58% |
 
-四项合计约占 69.36%。采集还记录到 `GenericBlockSparseAttention` 和 `LightningIndexerV2` 各执行 160 次。采样只覆盖一条短请求，且 profiler 停止时仍处于 `RECORD` 状态并提示解析可能不完整。CSV 和 trace 已导出，算子占比适用于此次采集窗口。服务吞吐与延迟来自关闭 profiler 的独立测试。完整 trace、算子表和流水指标位于 [profile.tar.gz](evidence/profile.tar.gz)，传输后已核对 SHA-256。
+四项合计约占 69.36%。采集还记录到 `GenericBlockSparseAttention` 和 `LightningIndexerV2` 各执行 160 次。采样只覆盖一条短请求，且 profiler 停止时仍处于 `RECORD` 状态并提示解析可能不完整。CSV 和 trace 已导出，算子占比适用于此次采集窗口。服务吞吐与延迟来自关闭 profiler 的独立测试。完整 trace、算子表和流水指标位于 profile.tar.gz，传输后已核对 SHA-256。
 
-验证容器已停止，NPU 进程清空，HBM 回落至 3,445 MiB。服务器留档目录为 `~/qwen4-a2-validation-20261210`。
+验证容器已停止，NPU 进程清空，HBM 回落至 3,445 MiB。

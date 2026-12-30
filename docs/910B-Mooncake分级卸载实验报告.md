@@ -16,8 +16,6 @@
 | 0.3.14.post1，预取关 | **995.02** | **20.32** | **3.576** | **83.32** | 41.64 | 13.12 | 1,699 | **−40.2%** | **+8.9%** |
 | 0.3.14.post1，预取开 | 1,020.73 | 20.54 | 3.630 | 82.78 | 41.64 | 14.25 | 2,880 | −38.6% | +8.2% |
 
-![五种方案的性能和资源比较](../experiments/ascend910b/kv-offload/mooncake/comparison.png)
-
 **只在最后两行之间评估预取。** 两行使用同一派生镜像、同一传输引擎初始化路径、同一主存池和后台间隔。基础 SSD 组保留了原版后台间隔，存在缓存写入失败。纯主存组使用默认对象租期，轮转时没有命中。它的首字变化不能解释成主存恢复收益。扣掉固定等待后，五组吞吐依次为 109.20、108.83、120.40、123.61、122.44 token/s。
 
 | 方案 | 首问平均首字 ms | 续问首字中位数 ms | 三批续问平均首字 ms | 续问平均排队 ms | 外部恢复 token | 仍需计算 token |
@@ -84,6 +82,6 @@
 首次基础 SSD 未释放文件页缓存，43,776 token 外部命中，首字 1,069 毫秒。后续物理回读组将对象租期从默认 10 秒调到 2 秒，同时对实验文件发出逐文件页缓存释放建议。原版基础 SSD 仍有 48 个键写入失败。新版使用默认 10 秒后台处理间隔时，预取关和开分别有 35、115 个键写入失败，恢复 72,576、43,776 token，首字 993、1,149 毫秒。由于缺失历史不同，未采用这对结果计算预取增益。交换顺序并将文件卸载心跳设为 1 秒，两组写入错误均降为零，三批复用量逐批相同。这是本机最有价值的配置调整，尚未独立量化其普遍收益。历史写入失败会降低可用命中量，即使推理请求本身成功也需要关注。
 
 - [启动、复测及回滚说明](../experiments/ascend910b/kv-offload/mooncake/README.md) · [构建文件](../experiments/ascend910b/kv-offload/mooncake/Dockerfile.prefetch) · [预取补丁](../experiments/ascend910b/kv-offload/mooncake/patches/19472.diff)
-- [统计结果](../experiments/ascend910b/kv-offload/mooncake/summary.json) 含各批次、均值、中位数、排队、计数器与精度明细。原始记录位于[实验目录](../experiments/ascend910b/kv-offload/mooncake/evidence/)，按运行标识追踪。短答主表依次对应 `E1-o6ij9ss3`、`E2-kez2gpxc`、`E3-mzz7qim3`、`P0-hl8k9qtm`、`P1-8bujfal7`。长答为 `E1-5otww7in`、`P0-afpd_yuk`。空池检查为 `E2-38luqsv9`，读取诊断为 `P1-mjjn9qox`。
-- 实验服务已停止，确认卡上无剩余 KV 进程后恢复 `combined-perf-20261215`。原始镜像保留，派生镜像和缓存目录保留供复核。服务器 `kv-mooncake-910b/ssd` 实占 28.75 GiB，累计上限 32 GiB。继续做完整 SSD 对照前需腾出空间。本次未删除数据。[恢复记录](../experiments/ascend910b/kv-offload/mooncake/evidence/restored.txt)
-- 实施依据包括[工作区规范](../AGENTS.md)、[前期选型](910B-KV卸载开源案例与选型.md)和 [AscendStore 0.30 配置指南](../references/vllm-ascend-v030/docs/source/user_guide/feature_guide/kv_cache_pool_ascend_store.md)。
+- [统计结果](../experiments/ascend910b/kv-offload/mooncake/summary.json) 含各批次、均值、中位数、排队、计数器与精度明细。原始记录位于实验目录，按运行标识追踪。短答主表依次对应 `E1-o6ij9ss3`、`E2-kez2gpxc`、`E3-mzz7qim3`、`P0-hl8k9qtm`、`P1-8bujfal7`。长答为 `E1-5otww7in`、`P0-afpd_yuk`。空池检查为 `E2-38luqsv9`，读取诊断为 `P1-mjjn9qox`。
+- 实验服务已停止，确认卡上无剩余 KV 进程后恢复 `combined-perf-20261215`。原始镜像保留，派生镜像和缓存目录保留供复核。服务器 `kv-mooncake-910b/ssd` 实占 28.75 GiB，累计上限 32 GiB。继续做完整 SSD 对照前需腾出空间。本次未删除数据。恢复记录
+- 实施依据包括工作区规范、[前期选型](910B-KV卸载开源案例与选型.md)和 AscendStore 0.30 配置指南。

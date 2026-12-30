@@ -9,4 +9,4 @@
 - [ ] Strata correctness gate: FAIL. Text equality was C1 1/1, C4 1/4, C8 3/8, C16 3/16.
 - [ ] Candidate graph/MTP2 and formal performance acceptance: NOT RUN after correctness failure; guard remains enabled.
 
-Raw evidence is under `/home/labuser/workspace/strata-910b-migration-20261203/runs/validation-20261204`; summary is `VALIDATION-REPORT-20261204.json`.
+Raw evidence is under `$HOME/workspace/strata-910b-migration-20261203/runs/validation-20261204`; summary is `VALIDATION-REPORT-20261204.json`.

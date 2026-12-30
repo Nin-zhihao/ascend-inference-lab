@@ -23,6 +23,6 @@ B0 全驻留 W4。P 使用相同 W4 六字段逐专家换入。K 在 NPU 使用 
 
 P 每次都通过加权输出与 B0 的逐元素容差比较（rtol=0.01、atol=0.001）。K 全热样本通过相同检查，冷样本记录误差，未达到同算术正式候选资格。当前两种实现的 56 个形状/数据集/线程配置中，B0 全部取得最短中位时间。重复冷专家有利于 P，长 prefill 的本机 CPU BF16 较慢。decode16 的 P/K 排序在 8 线程调参集和筛选集之间反转，不能用行数单独决定切换。当前两臂均无相对 B0 的净时间收益，不据此部署自动切换或进入正式收益测试。固定路由实验无法推断生产命中分布。
 
-[完整中位数](matrix.L0kybc/medians.json)；[独立筛选的主机时间线](matrix.L0kybc/screen-8.log)；[运行哈希](matrix.L0kybc/manifest)。原始主机时间线的单位为 monotonic ns。GMM 和六字段拷贝计数来自调用点，KT 输入和输出字节按有效载荷计算；设备侧计数取自每份 trace 的 Ascend Hardware 完整事件；同步 aclrtMemcpy 用 API 调用数及六字段物理宽度对账。未插桩版本的精确源码保存在 matrix.ZDsN6I/，该目录另存 B0/P 复测。[42 份设备 profiler trace](matrix.b69sRG.tar.gz) 已归档。[逐格审计](profile-audit.json) 对 14 个筛选形状分别核对三臂，全部 GMM 设备事件数与调用点吻合。性能中位数来自独立的无 profiler 运行。正式文图精度、整机净 HBM 和并发吞吐均未在本矩阵中测量。
+完整中位数；独立筛选的主机时间线；运行哈希。原始主机时间线的单位为 monotonic ns。GMM 和六字段拷贝计数来自调用点，KT 输入和输出字节按有效载荷计算；设备侧计数取自每份 trace 的 Ascend Hardware 完整事件；同步 aclrtMemcpy 用 API 调用数及六字段物理宽度对账。未插桩版本的精确源码保存在 matrix.ZDsN6I/，该目录另存 B0/P 复测。42 份设备 profiler trace 已归档。逐格审计 对 14 个筛选形状分别核对三臂，全部 GMM 设备事件数与调用点吻合。性能中位数来自独立的无 profiler 运行。正式文图精度、整机净 HBM 和并发吞吐均未在本矩阵中测量。
 
 后续按相同 C8 载荷对照逐行、按段和现场打包。现场打包的 17.64 ms 高于原始逐行的 9.28 ms。[拷贝归因](COPY-ATTRIBUTION.md)
