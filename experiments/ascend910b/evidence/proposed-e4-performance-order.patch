@@ -1,0 +1,23 @@
+--- a/openspec/changes/strata-expert-cache-ascend910b/design.md
++++ b/openspec/changes/strata-expert-cache-ascend910b/design.md
+@@ -60,6 +60,10 @@
+ 保留router与原生W8A8后处理/dispatch/GMM/combine，在真实top-k后准备专家、重映射ID，并同步更新dispatch专家范围与分组计数。主机权重自有存储；NPU保留固定槽；拷完权重及全部scale后发布映射；计算完成后才允许覆盖槽。禁止漏算、改路由或用预测替代真实专家。
+ 
+ 先验证同步补载；再加LRU/近期频率与独立copy stream/event。预测错误只增加搬运，真实miss必须补齐。一次forward的所有独立必需专家受保护。超过槽数或prefill时使用一个兼容整层池，记录整层回退与字节；布局异构时必须显式区分池或报错，不能误复用。
++
++E4 实测补充：整层池保留为精度参考和不适合分组时的显式回退。正式槽位选型前，对 prefill 与槽溢出验证按实际路由分组的流式执行：优先将已有设备驻留权重用于当前批次，只从主机搬入该组必需冷专家；保持原逻辑路由、权重、输出位置，优先只调用一次原生 token combine，避免多次 BF16 归约改变顺序。以有界打包缓冲和事件保护数据生命周期，禁止静默吞掉必需拷贝失败。复用原生 GMM，不预设要新增设备算子。
++
++B3 为无预取对照；只有实测有净收益才选用 B4。变更后的实际候选须重跑受影响的 G0、完整 G1 及固定 KV 一致性核验，再进入正式槽位筛选。原 G0–G6 阈值、主矩阵和比较协议保持。
+ 
+ 逐层、分块完成原生NZ准备并释放临时NPU资源，不先完整加载所有专家再卸载。以真实storage/padding/stride验证单专家边界，禁止按逻辑numel推算。共享/视觉专家保留原路径；关闭MTP时不执行其draft，仍记录模型加载器是否保留其权重。
+ 
+--- a/openspec/changes/strata-expert-cache-ascend910b/tasks.md
++++ b/openspec/changes/strata-expert-cache-ascend910b/tasks.md
+@@ -37,6 +37,7 @@
+ - [x] 5.1 实现简单热点缓存与独立专家命中统计；测试本批所有必需专家受保护，计数满足总需求=命中+缺失，逐字节状态与原始专家对应。
+ - [x] 5.2 加入copy stream/event及有界预取；测试buffer/slot在copy或compute未完成时不能复用，错预测/取消/中途失败不改变真实路由。
+ - [x] 5.3 复用内置Level1+PipeUtilization profiler采prefill和稳态decode，验收trace/CSV齐全并拆分D2H/host调度/H2D/GMM；报告B2/B3/B4关键路径、无用预取和回退率。
++- [ ] 5.3a 以原整层回退为精度参考，验证按真实路由分组的 prefill/溢出流式路径及减少逐专家同步提交的有界搬运；上板核对 route 贡献、物理字节、拷贝失败和事件次序。以相同 C8 输入对照 B0/B3/B4，记录 H2D 字节、TTFT、TPOT、资源上界和预取净收益；性能选型可以关闭预取。重跑受影响 G0、完整 G1 与 4.5 固定 KV 一致性后进入 5.4。
+ - [ ] 5.4 对槽数64/128/192及必要的16槽单层诊断做独立筛选，记录冷热缓存与同领域/混合领域差异；选一个候选冻结配置和验证集，后续不得按结果改主格。
+ 
+ ## 6. E5 显存、吞吐与容量验证

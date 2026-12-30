@@ -1,0 +1,120 @@
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/prefill_reuse_plan.py b/python/sglang/srt/hardware_backend/npu/moe/prefill_reuse_plan.py
+new file mode 100644
+index 000000000..43a065bfe
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/moe/prefill_reuse_plan.py
+@@ -0,0 +1,34 @@
++"""Plan physical-row reuse on validated eager W8 prefill ownership."""
++
++
++def schedule(owners, counts, slots):
++    if len(owners) != slots or len(counts) != 256 or not 128 <= slots < 256:
++        raise ValueError('unsupported W8 expert layout')
++    windows = []
++    row = 0
++    for lo in range(0, 256, slots):
++        active = [e for e in range(lo, min(lo + slots, 256)) if counts[e]]
++        size = sum(counts[e] for e in active)
++        if size:
++            windows.append((lo, row, size, active))
++        row += size
++
++    def simulate(order):
++        physical = list(owners)
++        published = [-1] * slots
++        plan = []
++        transfers = 0
++        for lo, start, size, active in order:
++            load = []
++            for expert in active:
++                slot = expert - lo
++                if physical[slot] != expert:
++                    load.append(expert)
++                    physical[slot] = expert
++                published[slot] = expert
++            plan.append((lo, start, size, load))
++            transfers += len(load)
++        return transfers, plan, published
++
++    # Stable forward ties preserve the original final placement.
++    return min((simulate(windows), simulate(reversed(windows))), key=lambda x: x[0])
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+index 7623cb8cf..267a018f7 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+@@ -45,6 +45,9 @@ class W8PagedLayer:
+         if self.bulk_prefill and not self.device_pager:
+             raise ValueError('registered prefill waves require mapped banks')
+         self.keep_prefill=os.environ.get('STRATA_W8_PUBLISH_PREFILL','0')=='1'
++        self.reuse_prefill = os.environ.get('STRATA_W8_REUSE_PREFILL', '0') == '1'
++        if self.reuse_prefill and not (self.keep_prefill and self.gather_prefill):
++            raise ValueError('prefill reuse requires published six-field gather slots')
+         if self.keep_prefill and not self.device_pager:raise ValueError('prefill handoff requires device pager')
+         if not self.device_pager and not args.disable_cuda_graph:raise ValueError('host pager requires eager')
+         self.ring=None
+@@ -92,6 +95,10 @@ class W8PagedLayer:
+             fast_decide[(1,)](ids,weights,self.step,self.se,self.es,self.ages,self.src,self.dst,self.cnt,rid,rw,T=T,E=self.e,K=self.k,BLOCK_T=1<<(T-1).bit_length(),BLOCK_K=1<<(self.k-1).bit_length())
+             compact_page_in(self.hosts,self.slots,self.widths,self.src,self.dst,self.cnt,layout=self.layout)
+             return native(x,rid,rw,self.fields)
++        prior = None
++        if getattr(self, 'reuse_prefill', False):
++            # A decode graph can change ownership without any host code running.
++            prior = self.se.cpu().tolist()
+         if self.device_pager:
+             # Host-driven prefill overwrites slots. Invalidate BOTH ownership views
+             # before using this path; the next captured decode must see no stale IDs.
+@@ -107,7 +114,9 @@ class W8PagedLayer:
+                 row=self.host[j][e]; buf=staging()[:row.numel()]; buf.copy_(row); p.npu_copy_storage_h2d(self.fields[j],buf.view(1,-1),num_rows=1,slot_offset=v)
+             if j==5 and admitted is not None:admitted[v]=e
+             misses+=int(j==0)
+-        if len(distinct)<=self.k:
++        if prior is not None and len(distinct)>self.k:
++            ys, misses, admitted = self._reuse_waves(x, ids, weights, flat, prior)
++        elif len(distinct)<=self.k:
+             lease=self.ctl.acquire(distinct,copy,torch.npu.synchronize);self.ctl.validate(lease)
+             remap=torch.tensor([lease[e][0] for e in flat],dtype=torch.int32,device=x.device).view_as(ids)
+             ys=native(x,remap,weights,self.fields)
+@@ -157,3 +166,43 @@ class W8PagedLayer:
+         self.calls+=1
+         if self.layer==0 and (self.calls<=10 or self.calls%64==0):print(f'STRATA_FORWARD layer=0 call={self.calls} rows={len(x)} misses={misses} bytes={misses*self.bytes} backend={"acl_ring_async" if self.ring is not None else "acl_sync_mmap"} retained={sum(e>=0 for e in admitted) if admitted is not None else 0}',flush=True)
+         return ys.to(x.dtype)
++
++    def _reuse_waves(self, x, ids, weights, flat, prior):
++        from collections import Counter
++        from .prefill_reuse_plan import schedule
++
++        ops = torch.ops.npu
++        freq = Counter(flat)
++        misses, waves, published = schedule(prior, [freq[e] for e in range(self.e)], self.k)
++        quant, idx, counts, scale = ops.npu_moe_init_routing_v2(
++            x, ids, active_num=ids.numel(), expert_num=self.e,
++            expert_tokens_num_type=1, expert_tokens_num_flag=True,
++            active_expert_range=[0, self.e], quant_mode=1)
++        outputs = {}
++        for lo, start, size, load in waves:
++            if load:
++                n = len(load)
++                self.src[:n].copy_(torch.tensor(load, dtype=torch.int32, device='cpu'))
++                self.dst[:n].copy_(torch.tensor([e-lo for e in load], dtype=torch.int32, device='cpu'))
++                self.cnt.fill_(n)
++                compact_page_in(self.hosts, self.slots, self.widths, self.src, self.dst,
++                                self.cnt, layout=self.layout)
++            hi = min(lo+self.k, self.e)
++            group = counts[lo:hi].long()
++            group = torch.nn.functional.pad(group, (0, self.k-len(group))) if len(group)<self.k else group
++
++            def project(values, scales, j):
++                return ops.npu_grouped_matmul([values], [self.fields[j]], scale=[self.fields[j+1]],
++                    per_token_scale=[scales], group_list=group, split_item=2, group_type=0,
++                    group_list_type=1, output_dtype=x.dtype)[0]
++
++            gu = project(quant[start:start+size], scale[start:start+size], 0)
++            aq, asc = ops.npu_dequant_swiglu_quant(gu, quant_mode=1, activate_left=True)
++            outputs[lo] = project(aq, asc, 3)
++        # The routing kernel sorted by logical expert. Restore that exact order
++        # even when the physical copy and GMM waves were executed in reverse.
++        joined = torch.cat([outputs[lo] for lo in sorted(outputs)])
++        y = ops.npu_moe_finalize_routing(joined, skip1=None, skip2=None, bias=None,
++            scales=weights.to(x.dtype), expanded_src_to_dst_row=idx,
++            export_for_source_row=ids, drop_pad_mode=2)
++        return y, misses, published

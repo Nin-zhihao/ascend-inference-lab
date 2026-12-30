@@ -1,0 +1,61 @@
+From 03e5f6d38166882c77255130556a85db6636588d Mon Sep 17 00:00:00 2001
+From: Strata experiment <strata@localhost>
+Date: Thu, 10 Dec 2026 14:53:26 +0800
+Subject: [PATCH] Combine hot and cold BF16 expert rows with one native
+ finalizer
+
+---
+ .../npu/moe/strata_cpu/w8_cpu_layer.py        | 29 ++++++++++++++++---
+ 1 file changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_cpu_layer.py b/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_cpu_layer.py
+index f0a4890e4..3015bcb19 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_cpu_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_cpu_layer.py
+@@ -18,6 +18,24 @@ def native(x, ids, weights, fields):
+     gu=project(q,scale,fields[0],fields[1]);aq,asc=ops.npu_dequant_swiglu_quant(gu,quant_mode=1,activate_left=True)
+     down=project(aq,asc,fields[3],fields[4]);return ops.npu_moe_finalize_routing(down,skip1=None,skip2=None,bias=None,scales=weights.to(x.dtype),expanded_src_to_dst_row=idx,export_for_source_row=ids,drop_pad_mode=2)
+ 
++def native_hot_rows(x,mapped,fields):
++    # Return unweighted route rows. Only selected hot entries enter the NPU GMM.
++    flat=mapped.flatten(); pos=torch.where(flat>=0)[0]; n=flat.numel()
++    routes=torch.zeros((n,x.shape[1]),device=x.device,dtype=x.dtype)
++    if pos.numel():
++        rows=x.index_select(0,pos//mapped.shape[1]); local=flat[pos,None]
++        hot=native(rows,local,torch.ones_like(local,dtype=x.dtype),fields)
++        routes.index_copy_(0,pos,hot)
++    return routes
++
++def finish_joint(routes,ret,ids,weights,x):
++    # ret has exact BF16 route outputs in FP32 storage and zeros at hot positions.
++    # Select explicitly to preserve signed zero and avoid another arithmetic step.
++    mask,buf=ret
++    routes=torch.where(mask.flatten()[:,None],buf.to(device=x.device,dtype=x.dtype).view_as(routes),routes)
++    identity=torch.arange(ids.numel(),dtype=torch.int32,device=x.device)
++    return torch.ops.npu.npu_moe_finalize_routing(routes.contiguous(),skip1=None,skip2=None,bias=None,scales=weights.to(x.dtype),expanded_src_to_dst_row=identity,export_for_source_row=ids,drop_pad_mode=2)
++
+ class W8CpuLayer:
+     def __init__(self,layer,k):
+         global _SHARED
+@@ -41,10 +59,13 @@ class W8CpuLayer:
+             if any(e<0 or e>=256 for e in unique):raise ValueError('unsupported masked routes')
+             cold=sorted(set(unique)-self.hot); mapped=self.table[ii.long()];future=None
+             if cold:future=self.dispatch.submit(self.cpu.run,self.layer,xx.cpu(),cpu_ids,cold);nr+=sum(int((cpu_ids==e).sum()) for e in cold)
+-            hh=native(xx,mapped.clamp_min(0),ww.masked_fill(mapped<0,0),self.fields)
+-            if future is not None:
+-                ret=future.result();h2d+=ret.numel()*ret.element_size();hh=(hh.float()+(ret.to(xx.device)*ww.float()[:,:,None]).sum(1)).to(xx.dtype)
++            if future is None:
++                hh=native(xx,mapped,ww,self.fields)
++            else:
++                hot_rows=native_hot_rows(xx,mapped,self.fields);ret=future.result()
++                h2d+=ret.numel()*xx.element_size()
++                hh=finish_joint(hot_rows,(mapped<0,ret.to(xx.dtype)),ii,ww,xx)
+             parts.append(hh)
+         self.calls+=1
+-        if self.layer==0 and (self.calls<=10 or self.calls%64==0):print(f'STRATA_K_FORWARD call={self.calls} rows={len(x)} cold_routes={nr} return_bytes={h2d} cache_bytes={self.cpu.bytes}',flush=True)
++        if self.layer==0 and (self.calls<=10 or self.calls%64==0):print(f'STRATA_K_FORWARD combine=native_joint call={self.calls} rows={len(x)} cold_routes={nr} return_bytes={h2d} cache_bytes={self.cpu.bytes}',flush=True)
+         return parts[0] if len(parts)==1 else torch.cat(parts)
+\ No newline at end of file
+-- 
+2.43.0
+

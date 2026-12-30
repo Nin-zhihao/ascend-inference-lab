@@ -1,0 +1,100 @@
+From 4f5c4c989650746f74f43ca05969447c1e2ab8cd Mon Sep 17 00:00:00 2001
+From: Strata experiment <strata@localhost>
+Date: Thu, 10 Dec 2026 12:17:08 +0800
+Subject: [PATCH] Preserve verified resident expert ownership across prefill
+ waves
+
+---
+ .../sglang/kernels/ops/moe/eager_slots_w8.py  | 26 ++++++++++++++++++-
+ .../npu/moe/w8_hybrid_layer.py                |  3 ++-
+ .../npu/moe/w8_paged_layer.py                 | 12 ++++++---
+ 3 files changed, 35 insertions(+), 6 deletions(-)
+
+diff --git a/python/sglang/kernels/ops/moe/eager_slots_w8.py b/python/sglang/kernels/ops/moe/eager_slots_w8.py
+index 8ab52c821..f11039637 100644
+--- a/python/sglang/kernels/ops/moe/eager_slots_w8.py
++++ b/python/sglang/kernels/ops/moe/eager_slots_w8.py
+@@ -48,7 +48,31 @@ class EagerSlots:
+         for v in ready.values():self.ages[v]=self.epoch
+         return {e:(v,self.generations[v]) for e,v in ready.items()}
+ 
++    def install_at(self, assignments, copy_one, finish):
++        """Publish the fixed physical placement used by a globally sorted GMM wave."""
++        self.validate({})
++        pairs=list(assignments.items());targets=set(assignments.values())
++        if len(targets)!=len(pairs) or any(not 0<=v<len(self.owners) or e<0 for e,v in pairs):
++            raise ValueError('invalid fixed placement')
++        self.epoch+=1
++        pending=[(e,v) for e,v in pairs if self.owners[v]!=e]
++        moved={e for e,_ in pending};writes={v for _,v in pending}
++        # A move can leave another copy on the board. Invalidate its old logical
++        # lease along with every destination before publishing any replacements.
++        for v,owner in enumerate(self.owners):
++            if v in writes or owner in moved:
++                self.owners[v]=None;self.generations[v]+=1
++        try:
++            for e,v in pending:
++                for field in range(6):copy_one(field,e,v)
++            if pending:finish()
++        except BaseException:
++            self.poisoned=True
++            raise
++        for e,v in pairs:self.owners[v]=e;self.ages[v]=self.epoch
++        return {e:(v,self.generations[v]) for e,v in pairs}
++
+     def validate(self,leases):
+         if getattr(self,'poisoned',False):raise RuntimeError('discard failed layer executor')
+         for e,(v,g) in leases.items():
+-            if self.owners[v]!=e or self.generations[v]!=g:raise RuntimeError('stale expert slot')
++            if self.owners[v]!=e or self.generations[v]!=g:raise RuntimeError('stale expert slot')
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py b/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py
+index 207eda7f8..e84fb4b91 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py
+@@ -24,6 +24,7 @@ class RoutePlan:
+ 
+ _SHARED=None
+ class W8HybridLayer(W8PagedLayer):
++    track_overflow_slots=True
+     def __init__(self,layer,k):
+         global _SHARED
+         super().__init__(layer,k); from sglang.srt.runtime_context import get_server_args
+@@ -86,4 +87,4 @@ class W8HybridLayer(W8PagedLayer):
+         else:partial=(cold.to(x.device)*weights.float()[:,:,None]).sum(1);up=cold.numel()*4
+         self.steps+=1
+         if self.layer==0 and (self.steps<=10 or self.steps%64==0):print(f'STRATA_H_FORWARD mode={mode} reason={why} rows={len(x)} cold_routes={plan.cold_count} experts={len(plan.cold)} return_bytes={up}',flush=True)
+-        return (hot.float()+partial).to(x.dtype)
++        return (hot.float()+partial).to(x.dtype)
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+index 397344b41..6e6ae4a55 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+@@ -63,12 +63,16 @@ class W8PagedLayer:
+             from collections import Counter
+             ops=torch.ops.npu; freq=Counter(flat)
+             q,idx,counts,sc=ops.npu_moe_init_routing_v2(x,ids,active_num=ids.numel(),expert_num=self.e,expert_tokens_num_type=1,expert_tokens_num_flag=True,active_expert_range=[0,self.e],quant_mode=1)
+-            results=[];base=0; self.ctl=EagerSlots(self.k)
++            results=[];base=0; track=getattr(self,"track_overflow_slots",False)
++            if not track:self.ctl=EagerSlots(self.k)
+             for lo in range(0,self.e,self.k):
+                 hi=min(lo+self.k,self.e);active=[e for e in range(lo,hi) if freq[e]];n=sum(freq[e] for e in active)
+                 if not n:continue
+-                for e in active:
+-                    for j in range(6):copy(j,e,e-lo)
++                if track:
++                    lease=self.ctl.install_at({e:e-lo for e in active},copy,torch.npu.synchronize);self.ctl.validate(lease)
++                else:
++                    for e in active:
++                        for j in range(6):copy(j,e,e-lo)
+                 sizes=counts[lo:hi].long()
+                 if len(sizes)<self.k:sizes=torch.nn.functional.pad(sizes,(0,self.k-len(sizes)))
+                 def gmm(v,vs,j):
+@@ -80,4 +84,4 @@ class W8PagedLayer:
+             ys=ops.npu_moe_finalize_routing(torch.cat(results),skip1=None,skip2=None,bias=None,scales=weights.to(x.dtype),expanded_src_to_dst_row=idx,export_for_source_row=ids,drop_pad_mode=2)
+         self.calls+=1
+         if self.layer==0 and (self.calls<=10 or self.calls%64==0):print(f'STRATA_FORWARD layer=0 call={self.calls} rows={len(x)} misses={misses} bytes={misses*self.bytes} backend=acl_sync_mmap',flush=True)
+-        return ys.to(x.dtype)
++        return ys.to(x.dtype)
+-- 
+2.43.0
+

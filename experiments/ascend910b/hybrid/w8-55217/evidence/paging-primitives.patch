@@ -1,0 +1,896 @@
+From 12e12193ba30afcf91180ccbecf527aa5ded122d Mon Sep 17 00:00:00 2001
+From: Strata Experiment <strata@localhost>
+Date: Thu, 10 Dec 2026 09:22:01 +0800
+Subject: [PATCH] Backport pinned Ascend paging primitives and CANN mapped host
+ buffer
+
+---
+ .../sglang/kernels/ops/moe/acl_mapped_rows.py |  31 +
+ .../kernels/ops/moe/paged_experts_npu.py      | 654 ++++++++++++++++++
+ .../ops/moe/paged_experts_npu_gather.py       |  65 ++
+ .../ops/moe/paged_experts_npu_policy.py       | 102 +++
+ 4 files changed, 852 insertions(+)
+ create mode 100644 python/sglang/kernels/ops/moe/acl_mapped_rows.py
+ create mode 100644 python/sglang/kernels/ops/moe/paged_experts_npu.py
+ create mode 100644 python/sglang/kernels/ops/moe/paged_experts_npu_gather.py
+ create mode 100644 python/sglang/kernels/ops/moe/paged_experts_npu_policy.py
+
+diff --git a/python/sglang/kernels/ops/moe/acl_mapped_rows.py b/python/sglang/kernels/ops/moe/acl_mapped_rows.py
+new file mode 100644
+index 000000000..8e2725af0
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/acl_mapped_rows.py
+@@ -0,0 +1,31 @@
++"""Bounded, process-owned page-aligned host buffers and arch22 CANN 9 mapped DVAs."""
++import ctypes as C
++import mmap
++import torch
++
++
++class MappedRows:
++    def __init__(self, source):
++        self.acl = C.CDLL('libascendcl.so'); ptr = C.c_void_p
++        self.acl.aclrtHostRegisterV2.argtypes = [ptr, C.c_uint64, C.c_uint32]
++        self.acl.aclrtHostGetDevicePointer.argtypes = [ptr, C.POINTER(ptr), C.c_uint32]
++        self.acl.aclrtHostUnregister.argtypes = [ptr]
++        n = source.numel(); size = ((n + mmap.PAGESIZE-1)//mmap.PAGESIZE)*mmap.PAGESIZE
++        self.map = mmap.mmap(-1,size); self.tensor = torch.frombuffer(self.map,dtype=torch.uint8,count=n).reshape_as(source)
++        self.tensor.copy_(source); self.ptr=self.tensor.data_ptr(); self.registered=False
++        try:
++            self.check('register',self.acl.aclrtHostRegisterV2(self.ptr,size,2)); self.registered=True
++            address=ptr(); self.check('lookup',self.acl.aclrtHostGetDevicePointer(self.ptr,C.byref(address),0))
++            if not address.value: raise RuntimeError('Empty device-visible pointer')
++            self.address=address.value
++        except BaseException:
++            self.close(); raise
++
++    @staticmethod
++    def check(stage,rc):
++        if rc: raise RuntimeError(f'{stage}: aclError {rc}')
++
++    def close(self):
++        if self.registered:
++            torch.npu.synchronize(); self.check('unregister',self.acl.aclrtHostUnregister(self.ptr)); self.registered=False
++        self.tensor=None; self.map.close()
+diff --git a/python/sglang/kernels/ops/moe/paged_experts_npu.py b/python/sglang/kernels/ops/moe/paged_experts_npu.py
+new file mode 100644
+index 000000000..7b8183135
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/paged_experts_npu.py
+@@ -0,0 +1,654 @@
++"""NPU backend for paged-experts device-side kernels and pinned host memory.
++
++Replaces the CUDA JIT kernels in ``paged_experts.cuh`` on Ascend:
++- ``npu_paged_experts_decide`` and ``npu_paged_experts_precopy_plan`` run as
++  single-program Triton-Ascend kernels on the NPU.
++- Decode uses a compact device-side LRU plan and batches active transfers from all
++  weight tensors into MemFabric sparse_copy calls. If MemFabric is unavailable,
++  Triton gather_rows copies the same compact plan.
++"""
++
++from __future__ import annotations
++
++import logging
++import math
++import weakref
++from functools import cache
++from typing import Dict, Optional, Tuple
++
++import torch
++
++logger = logging.getLogger(__name__)
++
++_MAX_SPARSE_ENTRIES = 256
++_ACL_BASE_FORMATS = (0, 1, 2)  # NCHW, NHWC, ND
++_ACL_MEMCPY_HOST_TO_DEVICE = 1
++_ACL_MEMCPY_DEVICE_TO_HOST = 2
++
++# Maps host tensor storage data_ptr -> device virtual address (DVA) when
++# registered via MemFabric or ACL.
++_HOST_DVA_MAP: Dict[int, int] = {}
++
++
++def _try_import_triton():
++    import triton
++    import triton.language as tl
++
++    return triton, tl
++
++
++def _build_triton_kernels():
++    # Triton resolves deferred tl.constexpr annotations in the module namespace.
++    global tl
++    triton, tl = _try_import_triton()
++
++    from sglang.kernels.ops.moe.paged_experts_npu_policy import decide_kernel
++
++    @triton.jit
++    def _paged_experts_precopy_plan_kernel(
++        Logits,
++        Step,
++        SlotExpert,
++        ExpertSlot,
++        SlotLastuse,
++        Src,
++        Dst,
++        Count,
++        Last,
++        LastStamp,
++        Counts,
++        TOP_K: tl.constexpr,
++        MARGIN: tl.constexpr,
++        MAX_COPIES: tl.constexpr,
++        E: tl.constexpr,
++        K: tl.constexpr,
++        BLOCK_E: tl.constexpr,
++        BLOCK_K: tl.constexpr,
++    ):
++        e_idx = tl.arange(0, BLOCK_E)
++        k_idx = tl.arange(0, BLOCK_K)
++        e_mask = e_idx < E
++        k_mask = k_idx < K
++
++        now = tl.load(Step)
++        then = tl.load(LastStamp)
++
++        # Tally previous precopy plan.
++        used_cnt = 0
++        wasted_cnt = 0
++        for t in range(K):
++            prev_e = tl.load(Last + t).to(tl.int32)
++            if prev_e >= 0:
++                if prev_e < E:
++                    sl = tl.load(ExpertSlot + prev_e).to(tl.int32)
++                    if sl >= 0 and sl < K:
++                        lu = tl.load(SlotLastuse + sl).to(tl.int32)
++                        if lu > then:
++                            used_cnt += 1
++                        else:
++                            wasted_cnt += 1
++                    else:
++                        wasted_cnt += 1
++                else:
++                    wasted_cnt += 1
++                tl.store(Last + t, -1)
++
++        logits = tl.load(Logits + e_idx, mask=e_mask, other=-float("inf")).to(
++            tl.float32
++        )
++        max_logit = tl.max(logits, axis=0)
++        denom = tl.sum(tl.where(e_mask, tl.exp(logits - max_logit), 0.0), axis=0)
++
++        # Find top_k + 1 highest logits (tie-break by lowest expert id).
++        work = logits
++        top_vals_k1 = 0.0
++        # Reconstruct the protected set from the top-k boundary to avoid
++        # carrying vector-valued ages and masks through dynamic Ascend branches.
++        cutoff_val = -float("inf")
++        cutoff_id = 0
++        for r in range(TOP_K + 1):
++            idx = tl.argmax(work, axis=0)
++            val = tl.max(work, axis=0)
++            if r == TOP_K - 1:
++                cutoff_val = val
++                cutoff_id = idx.to(tl.int32)
++            if r == TOP_K:
++                top_vals_k1 = val
++            work = tl.where(e_idx == idx, -float("inf"), work)
++
++        int64_max = 9223372036854775807
++        work3 = logits
++        n = 0
++        skipped = 0
++        for r in range(TOP_K):
++            idx = tl.argmax(work3, axis=0).to(tl.int32)
++            val = tl.max(work3, axis=0)
++            work3 = tl.where(e_idx == idx, -float("inf"), work3)
++            if (idx >= 0) & (idx < E) & (n < MAX_COPIES):
++                margin = (
++                    tl.exp(val - max_logit) - tl.exp(top_vals_k1 - max_logit)
++                ) / denom
++                sl = tl.load(ExpertSlot + idx).to(tl.int32)
++                if margin > MARGIN and sl < 0:
++                    lastuse = tl.load(SlotLastuse + k_idx, mask=k_mask, other=0).to(
++                        tl.int64
++                    )
++                    resident = tl.load(SlotExpert + k_idx, mask=k_mask, other=-1)
++                    valid = (resident >= 0) & (resident < E)
++                    value = tl.load(
++                        Logits + tl.where(valid, resident, 0),
++                        mask=valid,
++                        other=-float("inf"),
++                    ).to(tl.float32)
++                    protected = valid & (
++                        (value > cutoff_val)
++                        | ((value == cutoff_val) & (resident <= cutoff_id))
++                    )
++                    avail = k_mask & (~protected)
++                    score = tl.where(
++                        avail, (lastuse << 16) | k_idx.to(tl.int64), int64_max
++                    )
++                    best = tl.min(score, axis=0)
++                    if best < int64_max:
++                        victim = (best & 0xFFFF).to(tl.int32)
++                        old = tl.load(SlotExpert + victim).to(tl.int32)
++                        if old >= 0 and old < E:
++                            tl.store(ExpertSlot + old, -1)
++                        tl.store(SlotExpert + victim, idx)
++                        tl.store(ExpertSlot + idx, victim)
++                        tl.store(SlotLastuse + victim, now)
++                        tl.store(Last + n, idx)
++                        tl.store(Src + n, idx)
++                        tl.store(Dst + n, victim)
++                        n += 1
++                else:
++                    skipped += 1
++
++        tl.store(Count, n)
++        tl.store(LastStamp, now)
++        tl.store(Counts + 0, tl.load(Counts + 0) + n)
++        tl.store(Counts + 1, tl.load(Counts + 1) + used_cnt)
++        tl.store(Counts + 2, tl.load(Counts + 2) + wasted_cnt)
++        tl.store(Counts + 3, tl.load(Counts + 3) + skipped)
++
++    @triton.jit
++    def _prepare_gather_descriptors_kernel(
++        Hosts,
++        Gpus,
++        RowBytes,
++        Src,
++        Dst,
++        Count,
++        OutSrcs,
++        OutDsts,
++        OutLens,
++        BatchCounts,
++        P: tl.constexpr,
++        K: tl.constexpr,
++        BLOCK_K: tl.constexpr,
++        BATCH: tl.constexpr,
++    ):
++        i = tl.arange(0, BLOCK_K)
++        n = tl.minimum(K, tl.load(Count).to(tl.int32))
++        active = (i < K) & (i < n)
++        src_e = tl.load(Src + i, mask=active, other=0).to(tl.int64)
++        dst_s = tl.load(Dst + i, mask=active, other=0).to(tl.int64)
++        for batch in tl.static_range((P * K + BATCH - 1) // BATCH):
++            # An empty batch submits one zero-length descriptor on this runtime.
++            size = tl.maximum(1, tl.minimum(BATCH, n * P - batch * BATCH))
++            tl.store(BatchCounts + batch, size)
++        for p in tl.static_range(P):
++            row = tl.load(RowBytes + p)
++            entry = i * P + p
++            tl.store(OutSrcs + entry, tl.load(Hosts + p) + src_e * row, mask=i < K)
++            tl.store(OutDsts + entry, tl.load(Gpus + p) + dst_s * row, mask=i < K)
++            tl.store(
++                OutLens + entry, tl.where(active, row, 0).to(tl.uint32), mask=i < K
++            )
++
++    return (
++        decide_kernel,
++        _paged_experts_precopy_plan_kernel,
++        _prepare_gather_descriptors_kernel,
++    )
++
++
++_KERNELS = None
++
++
++def _get_kernels():
++    global _KERNELS
++    if _KERNELS is None:
++        _KERNELS = _build_triton_kernels()
++    return _KERNELS
++
++
++def _query_dva(ptr: int, pinned: Optional[torch.Tensor] = None) -> int:
++    """Resolve the device-visible address (DVA) for a registered host pointer."""
++    # 1. Try sgl-kernel-npu's host_memory table (used by AclHostMemoryBackend / MemfabricHostMemoryBackend).
++    try:
++        from sgl_kernel_npu.operators.mem_cache.memfabric import host_memory as hm
++
++        for fn_name in ("lookup_host_dva", "get_device_pointer", "get_dva"):
++            fn = getattr(hm, fn_name, None)
++            if fn is not None:
++                arg = pinned if (pinned is not None and fn_name != "get_dva") else ptr
++                dva = int(fn(arg))
++                if dva > 0:
++                    return dva
++    except Exception:
++        pass
++
++    # 2. Try ACL runtime DVA lookup (valid for aclrtHostRegister-mapped memory).
++    try:
++        import acl
++
++        ret = acl.rt.host_get_device_pointer(ptr, 0)
++        if isinstance(ret, tuple):
++            dev_ptr, rc = ret[0], ret[1]
++            if rc == 0 and dev_ptr:
++                return int(dev_ptr)
++        elif ret:
++            return int(ret)
++    except Exception:
++        pass
++
++    # 3. Only query memfabric_hybrid.offload when the MemFabric host-memory backend is active,
++    #    avoiding noisy GetDva C++ errors on ACL-registered buffers.
++    try:
++        from sglang.srt.mem_cache.pool_host.npu_host_memory import (
++            memfabric_host_memory_enabled,
++        )
++
++        if memfabric_host_memory_enabled():
++            from memfabric_hybrid import offload
++
++            dva = int(offload.get_dva(ptr))
++            if dva > 0:
++                return dva
++    except Exception:
++        pass
++
++    return 0
++
++
++def alloc_pinned_npu_host(shape, dtype: torch.dtype) -> torch.Tensor:
++    """Allocate pinned host memory on NPU, registering DVA when available."""
++    nbytes = math.prod(shape) * dtype.itemsize
++    if nbytes == 0:
++        return torch.empty(shape, dtype=dtype, device="cpu")
++    tensor = torch.empty(shape, dtype=dtype, pin_memory=True)
++    ptr = tensor.data_ptr()
++    dva = _query_dva(ptr, tensor)
++    if dva > 0:
++        _HOST_DVA_MAP[ptr] = dva
++        weakref.finalize(tensor, _HOST_DVA_MAP.pop, ptr, None)
++    return tensor
++
++
++def npu_host_device_pointer(pinned: torch.Tensor) -> int:
++    """Return the device-visible address (DVA) of a pinned host tensor on NPU."""
++    ptr = pinned.data_ptr()
++    if ptr in _HOST_DVA_MAP:
++        return _HOST_DVA_MAP[ptr]
++    dva = _query_dva(ptr, pinned)
++    if not dva:
++        # Both MTE and gather_rows dereference this address on the NPU.
++        from sgl_kernel_npu.operators.mem_cache.memfabric.host_memory import (
++            register_acl_host_memory,
++        )
++
++        dva = int(register_acl_host_memory(pinned).device_ptr)
++    _HOST_DVA_MAP[ptr] = dva
++    weakref.finalize(pinned, _HOST_DVA_MAP.pop, ptr, None)
++    return dva
++
++
++def npu_paged_experts_decide(
++    topk: torch.Tensor,
++    topk_weights: torch.Tensor,
++    step: torch.Tensor,
++    slot_expert: torch.Tensor,
++    expert_slot: torch.Tensor,
++    slot_lastuse: torch.Tensor,
++    src: torch.Tensor,
++    dst: torch.Tensor,
++    count: torch.Tensor,
++    run_ids: torch.Tensor,
++    run_w: torch.Tensor,
++) -> None:
++    triton, _ = _try_import_triton()
++    decide_kernel, _, _ = _get_kernels()
++    t_size = topk.numel()
++    e_size = expert_slot.numel()
++    k_size = slot_expert.numel()
++    decide_kernel[(1,)](
++        topk,
++        topk_weights,
++        step,
++        slot_expert,
++        expert_slot,
++        slot_lastuse,
++        src,
++        dst,
++        count,
++        run_ids,
++        run_w,
++        T=t_size,
++        E=e_size,
++        K=k_size,
++        BLOCK_T=max(1, triton.next_power_of_2(t_size)),
++        BLOCK_K=max(1, triton.next_power_of_2(k_size)),
++    )
++
++
++def npu_paged_experts_precopy_plan(
++    logits: torch.Tensor,
++    top_k: int,
++    margin: float,
++    max_copies: int,
++    step: torch.Tensor,
++    slot_expert: torch.Tensor,
++    expert_slot: torch.Tensor,
++    slot_lastuse: torch.Tensor,
++    src: torch.Tensor,
++    dst: torch.Tensor,
++    count: torch.Tensor,
++    last: torch.Tensor,
++    last_stamp: torch.Tensor,
++    counts: torch.Tensor,
++) -> None:
++    triton, _ = _try_import_triton()
++    _, precopy_kernel, _ = _get_kernels()
++    e_size = expert_slot.numel()
++    k_size = slot_expert.numel()
++    precopy_kernel[(1,)](
++        logits,
++        step,
++        slot_expert,
++        expert_slot,
++        slot_lastuse,
++        src,
++        dst,
++        count,
++        last,
++        last_stamp,
++        counts,
++        TOP_K=int(top_k),
++        MARGIN=float(margin),
++        MAX_COPIES=int(max_copies),
++        E=e_size,
++        K=k_size,
++        BLOCK_E=max(1, triton.next_power_of_2(e_size)),
++        BLOCK_K=max(1, triton.next_power_of_2(k_size)),
++    )
++
++
++class _PageInOffload:
++    """Process-owned MemFabric context shared by layers on one NPU."""
++
++    def __init__(self, device_index):
++        self.device_index = device_index
++        self.available = False
++        self.pool = None
++        try:
++            from memfabric_hybrid import offload
++
++            pool = offload.Offload()
++            config = offload.OffloadConfig()
++            config.device_id = device_index
++            config.scene = offload.Scene.LOCAL
++            config.executor = offload.Executor.MTE
++            # MemFabric 1.5 allocates its local host pool in 1 GiB units.
++            config.reserve_size = config.alloc_size = 1 << 30
++            status = pool.initialize(config)
++            if status:
++                raise RuntimeError(f"initialize returned {status}")
++        except (ImportError, OSError, AttributeError, TypeError, RuntimeError) as exc:
++            self.disable(exc)
++        else:
++            self.pool = pool
++            self.available = True
++
++    def disable(self, reason):
++        self.available = False
++        logger.warning(
++            "Paged experts on NPU %s using Triton gather_rows after MemFabric failure: %s",
++            self.device_index,
++            reason,
++        )
++
++    def submit(self, calls, batches):
++        try:
++            for i in range(batches):
++                status = self.pool.sparse_copy(*calls[i])
++                if status:
++                    raise RuntimeError(f"sparse_copy returned {status}")
++        except (ImportError, OSError, AttributeError, TypeError, RuntimeError) as exc:
++            self.disable(exc)
++            return False
++        return True
++
++
++@cache
++def page_in_offload(device_index: int) -> _PageInOffload:
++    return _PageInOffload(device_index)
++
++
++class NPUSparsePageIn:
++    """Stable device descriptor buffers for a layer's graph replays."""
++
++    def __init__(self, num_tables, num_slots, device, layout=None):
++        self.layout = layout
++        self.offload = page_in_offload(device.index)
++        if not self.offload.available:
++            return
++        entries = num_tables * num_slots
++        self.sources = torch.empty(entries, dtype=torch.int64, device=device)
++        self.destinations = torch.empty_like(self.sources)
++        self.lengths = torch.empty(entries, dtype=torch.uint32, device=device)
++        batches = (entries + _MAX_SPARSE_ENTRIES - 1) // _MAX_SPARSE_ENTRIES
++        self.counts = torch.empty(batches, dtype=torch.uint32, device=device)
++        self.calls = []
++        for batch, start in enumerate(range(0, entries, _MAX_SPARSE_ENTRIES)):
++            span = slice(start, start + _MAX_SPARSE_ENTRIES)
++            self.calls.append(
++                (
++                    self.sources[span],
++                    self.destinations[span],
++                    self.lengths[span],
++                    self.counts[batch : batch + 1],
++                    device,
++                )
++            )
++
++    def copy(self, hosts, gpus, row_bytes, src, dst, count):
++        p, k = hosts.numel(), src.numel()
++        entries = p * k
++        if entries == 0:
++            return
++        if self.offload.available:
++            triton, _ = _try_import_triton()
++            _, _, prepare = _get_kernels()
++            prepare[(1,)](
++                hosts,
++                gpus,
++                row_bytes,
++                src,
++                dst,
++                count,
++                self.sources,
++                self.destinations,
++                self.lengths,
++                self.counts,
++                P=p,
++                K=k,
++                BLOCK_K=triton.next_power_of_2(k),
++                BATCH=_MAX_SPARSE_ENTRIES,
++            )
++            batches = triton.cdiv(entries, _MAX_SPARSE_ENTRIES)
++            if self.offload.submit(self.calls, batches):
++                return
++
++        from sglang.kernels.ops.moe.paged_experts_npu_gather import triton_page_in
++
++        # A failed submission may follow successful batches on this stream.
++        # Reissuing the entire compact plan writes identical bytes to each slot.
++        triton_page_in(hosts, gpus, row_bytes, src, dst, count, self.layout)
++
++
++# Compact-plan callers (e.g. precopy) may submit from a side stream. Keep their
++# scratch alive for graph replay and isolate simultaneous submissions across streams.
++_GATHER_WORKSPACES: Dict[Tuple[int, int, int, int], NPUSparsePageIn] = {}
++
++
++def npu_paged_experts_gather(
++    hosts: torch.Tensor,
++    gpus: torch.Tensor,
++    row_bytes: torch.Tensor,
++    src: torch.Tensor,
++    dst: torch.Tensor,
++    count: torch.Tensor,
++    blocks: int = 256,
++) -> None:
++    del blocks
++    device = hosts.device
++    stream = torch.npu.current_stream(device)
++    key = (device.index or 0, stream.npu_stream, hosts.numel(), src.numel())
++    workspace = _GATHER_WORKSPACES.get(key)
++    if workspace is None:
++        workspace = NPUSparsePageIn(hosts.numel(), src.numel(), device)
++        _GATHER_WORKSPACES[key] = workspace
++    workspace.copy(hosts, gpus, row_bytes, src, dst, count)
++
++
++def is_opaque_npu_tensor(tensor: torch.Tensor) -> bool:
++    """Whether ``tensor`` resides on NPU in a non-ND opaque format (e.g. FRACTAL_NZ)."""
++    if tensor.device.type != "npu":
++        return False
++    fmt = int(torch.ops.npu.get_npu_format(tensor))
++    return fmt not in _ACL_BASE_FORMATS
++
++
++def get_npu_format(tensor: torch.Tensor) -> int:
++    """Return the ACL format integer of an NPU tensor (2 = ND, 29 = FRACTAL_NZ)."""
++    return int(torch.ops.npu.get_npu_format(tensor))
++
++
++def npu_storage_nbytes(tensor: torch.Tensor) -> int:
++    """Actual physical byte size of an NPU tensor's backing storage."""
++    if tensor.device.type != "npu":
++        return tensor.numel() * tensor.element_size()
++    try:
++        import torch_npu
++
++        storage_elems = int(torch_npu.get_storage_size(tensor))
++        nbytes = storage_elems * tensor.element_size()
++        if nbytes > 0:
++            return nbytes
++    except Exception:
++        pass
++    return int(tensor.untyped_storage().nbytes())
++
++
++def npu_row_nbytes(tensor: torch.Tensor) -> int:
++    """Physical bytes per expert row (axis 0) of an NPU tensor."""
++    if tensor.shape[0] == 0:
++        return 0
++    total = npu_storage_nbytes(tensor)
++    if total % tensor.shape[0] != 0:
++        raise RuntimeError(
++            f"Opaque NPU tensor storage ({total} bytes) is not evenly divisible by "
++            f"{tensor.shape[0]} expert slots"
++        )
++    return total // tensor.shape[0]
++
++
++def npu_copy_storage_d2h(
++    host_dst: torch.Tensor, gpu_src: torch.Tensor, num_rows: Optional[int] = None
++) -> None:
++    """Copy raw physical storage bytes of ``num_rows`` leading experts from NPU to CPU."""
++    import acl
++
++    rows = gpu_src.shape[0] if num_rows is None else num_rows
++    if rows == 0:
++        return
++    row_bytes = npu_row_nbytes(gpu_src)
++    total_bytes = rows * row_bytes
++    if total_bytes == 0:
++        return
++    torch.npu.current_stream(gpu_src.device).synchronize()
++    ret = acl.rt.memcpy(
++        host_dst.data_ptr(),
++        total_bytes,
++        gpu_src.untyped_storage().data_ptr(),
++        total_bytes,
++        _ACL_MEMCPY_DEVICE_TO_HOST,
++    )
++    if ret != 0:
++        raise RuntimeError(f"acl.rt.memcpy D2H failed with status={ret}")
++
++
++def npu_copy_storage_h2d(
++    gpu_dst: torch.Tensor,
++    host_src: torch.Tensor,
++    *,
++    num_rows: Optional[int] = None,
++    slot_offset: int = 0,
++    non_blocking: bool = False,
++) -> None:
++    """Copy raw physical storage bytes from CPU to NPU slot(s) without format conversion."""
++    import acl
++
++    rows = host_src.shape[0] if num_rows is None else num_rows
++    if rows == 0:
++        return
++    row_bytes = npu_row_nbytes(gpu_dst)
++    total_bytes = rows * row_bytes
++    if total_bytes == 0:
++        return
++    dst_ptr = gpu_dst.untyped_storage().data_ptr() + slot_offset * row_bytes
++    src_ptr = host_src.data_ptr()
++    stream = torch.npu.current_stream(gpu_dst.device)
++    if non_blocking:
++        stream_ptr = int(getattr(stream, "npu_stream", None) or getattr(stream, "cuda_stream", 0))
++        ret = acl.rt.memcpy_async(
++            dst_ptr,
++            total_bytes,
++            src_ptr,
++            total_bytes,
++            _ACL_MEMCPY_HOST_TO_DEVICE,
++            stream_ptr,
++        )
++        if ret != 0:
++            raise RuntimeError(f"acl.rt.memcpy_async H2D failed with status={ret}")
++    else:
++        stream.synchronize()
++        ret = acl.rt.memcpy(
++            dst_ptr,
++            total_bytes,
++            src_ptr,
++            total_bytes,
++            _ACL_MEMCPY_HOST_TO_DEVICE,
++        )
++        if ret != 0:
++            raise RuntimeError(f"acl.rt.memcpy H2D failed with status={ret}")
++
++
++def npu_alloc_opaque_slot_table(
++    shape: Tuple[int, ...],
++    dtype: torch.dtype,
++    device: torch.device,
++    npu_format: int,
++) -> torch.Tensor:
++    """Allocate a K-slot NPU tensor with the preserved ACL format descriptor."""
++    from sglang.srt.hardware_backend.npu.utils import NPUACLFormat, npu_format_cast
++
++    raw = torch.empty(shape, dtype=dtype, device=device)
++    try:
++        acl_fmt = NPUACLFormat(npu_format)
++    except ValueError:
++        acl_fmt = None
++    if acl_fmt is not None:
++        return npu_format_cast(raw, acl_fmt)
++    return torch.ops.npu.npu_format_cast(raw, npu_format)
+diff --git a/python/sglang/kernels/ops/moe/paged_experts_npu_gather.py b/python/sglang/kernels/ops/moe/paged_experts_npu_gather.py
+new file mode 100644
+index 000000000..8adf4e3cd
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/paged_experts_npu_gather.py
+@@ -0,0 +1,65 @@
++"""Mapped-host page-in from AveZorgen's Ascend decode-graph gather_rows (042d7e627b)."""
++
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def gather_rows(
++    host_address,
++    src,
++    dst,
++    count,
++    slot_address,
++    row_bytes,
++    row_words: tl.constexpr,
++    block_words: tl.constexpr,
++    word_bytes: tl.constexpr,
++):
++    copy = tl.program_id(1)
++    # A2 mapped loads can fault when a load mask is used in place of this branch.
++    if copy < tl.load(count):
++        expert = tl.load(src + copy).to(tl.int64)
++        slot = tl.load(dst + copy).to(tl.int64)
++        word = tl.int32 if word_bytes == 4 else tl.int16
++        host = tl.load(host_address).to(tl.pointer_type(word))
++        slots = tl.load(slot_address).to(tl.pointer_type(word))
++        lanes = tl.arange(0, block_words)
++        if row_words:
++            words = tl.program_id(0) * block_words + lanes
++            data = tl.load(host + expert * row_words + words)
++            tl.store(slots + slot * row_words + words, data)
++        else:
++            # Low-level callers can supply all metadata on device. Keep host
++            # reads in bounds even on the final partial tile of an unbound row.
++            width = tl.load(row_bytes) // word_bytes
++            for tile in range(
++                tl.program_id(0), tl.cdiv(width, block_words), tl.num_programs(0)
++            ):
++                words = tile * block_words + lanes
++                data = tl.load(host + expert * width + tl.minimum(words, width - 1))
++                tl.store(slots + slot * width + words, data, mask=words < width)
++
++
++def triton_page_in(hosts, gpus, row_bytes, src, dst, count, layout=None):
++    if not src.numel():
++        return
++    for p in range(hosts.numel()):
++        if layout is None:
++            # No host-side readback or synchronization during graph capture.
++            words, block, word_bytes, tiles = 0, 256, 2, 32
++        else:
++            words, word_bytes = layout[p]
++            block = min(4096, words & -words)
++            tiles = words // block
++        gather_rows[(tiles, src.numel())](
++            hosts[p : p + 1],
++            src,
++            dst,
++            count,
++            gpus[p : p + 1],
++            row_bytes[p : p + 1],
++            words,
++            block,
++            word_bytes,
++        )
+diff --git a/python/sglang/kernels/ops/moe/paged_experts_npu_policy.py b/python/sglang/kernels/ops/moe/paged_experts_npu_policy.py
+new file mode 100644
+index 000000000..966c43ba0
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/paged_experts_npu_policy.py
+@@ -0,0 +1,102 @@
++"""Device LRU policy and compact page-in plan on Ascend."""
++
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _apply_lru(
++    Topk,
++    Step,
++    SlotExpert,
++    ExpertSlot,
++    SlotLastuse,
++    Src,
++    Dst,
++    Count,
++    T: tl.constexpr,
++    E: tl.constexpr,
++    K: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++):
++    slots = tl.arange(0, BLOCK_K)
++    active = slots < K
++    resident = tl.load(SlotExpert + slots, mask=active, other=-1)
++    ages = tl.load(SlotLastuse + slots, mask=active, other=2147483647)
++    now = tl.load(Step) + 1
++    for i in range(T):
++        expert = tl.load(Topk + i)
++        valid = (expert >= 0) & (expert < E)
++        ages = tl.where(valid & (resident == expert), now, ages)
++    tl.store(SlotLastuse + slots, ages, mask=active)
++
++    misses = 0
++    for i in range(T):
++        expert = tl.load(Topk + i)
++        if expert >= 0 and expert < E:
++            resident = tl.load(SlotExpert + slots, mask=active, other=-1)
++            hit = tl.min(tl.where(active & (resident == expert), slots, K), 0)
++            if hit == K:
++                ages = tl.load(SlotLastuse + slots, mask=active, other=2147483647)
++                oldest = tl.min(tl.where(active & (ages != now), ages, 2147483647), 0)
++                victim = tl.min(
++                    tl.where(active & (ages != now) & (ages == oldest), slots, K), 0
++                )
++                # DeviceExecutor only dispatches when the route count fits in K.
++                old = tl.min(tl.where(slots == victim, resident, 2147483647), 0)
++                resident = tl.where(slots == victim, expert, resident)
++                ages = tl.where(slots == victim, now, ages)
++                tl.store(SlotExpert + slots, resident, mask=active)
++                tl.store(SlotLastuse + slots, ages, mask=active)
++                tl.store(
++                    ExpertSlot + tl.maximum(old, 0), -1, mask=(old >= 0) & (old < E)
++                )
++                tl.store(ExpertSlot + expert, victim)
++                tl.store(Src + misses, expert)
++                tl.store(Dst + misses, victim)
++                misses += 1
++    tl.store(Step, now)
++    tl.store(Count, misses)
++
++
++@triton.jit
++def decide_kernel(
++    Topk,
++    Weights,
++    Step,
++    SlotExpert,
++    ExpertSlot,
++    SlotLastuse,
++    Src,
++    Dst,
++    Count,
++    RunIds,
++    RunW,
++    T: tl.constexpr,
++    E: tl.constexpr,
++    K: tl.constexpr,
++    BLOCK_T: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++):
++    _apply_lru(
++        Topk,
++        Step,
++        SlotExpert,
++        ExpertSlot,
++        SlotLastuse,
++        Src,
++        Dst,
++        Count,
++        T,
++        E,
++        K,
++        BLOCK_K,
++    )
++    routes = tl.arange(0, BLOCK_T)
++    ids = tl.load(Topk + routes, mask=routes < T, other=-1).to(tl.int32)
++    valid = (ids >= 0) & (ids < E)
++    mapped = tl.load(ExpertSlot + tl.where(valid, ids, 0), mask=valid, other=-1)
++    active = valid & (mapped >= 0)
++    weights = tl.load(Weights + routes, mask=routes < T, other=0.0)
++    tl.store(RunIds + routes, tl.where(active, mapped, 0), mask=routes < T)
++    tl.store(RunW + routes, tl.where(active, weights, 0.0), mask=routes < T)
+-- 
+2.43.0
+

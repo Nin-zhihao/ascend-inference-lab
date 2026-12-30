@@ -1,0 +1,13 @@
+--- frozen/model_runner.py
++++ combined/model_runner.py
+@@ -1863,7 +1863,9 @@
+             ctx_mgr = contextlib.nullcontext()
+         else:
+             ctx_mgr = forward_context(ForwardContext(attn_backend=self.attn_backend))
+-        with ctx_mgr:
++        from sglang.srt.hardware_backend.npu.moe.combined_forward import observe_forward
++
++        with ctx_mgr, observe_forward(forward_batch.forward_mode):
+             mode_check = (
+                 forward_batch.forward_mode.is_cpu_graph
+                 if self.device == "cpu"

@@ -1,0 +1,68 @@
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+index fb455a12b..acc3d2245 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+@@ -38,6 +38,9 @@ class W8PagedLayer:
+             k=read_schedule(schedule,os.environ.get('STRATA_W8_SLOT_PLAN_SHA256'),k)[layer.layer_id]
+         self.k=k;self.layer=layer.layer_id; self.ctl=EagerSlots(k); self.fields=[];self.host=[]; self.files=[];self.views=[]; self.calls=0
+         self.device_pager=os.environ.get('STRATA_W8_DEVICE_PAGER','0')=='1'
++        self.bulk_prefill = os.environ.get('STRATA_W8_REGISTERED_WAVE','0') == '1'
++        if self.bulk_prefill and not self.device_pager:
++            raise ValueError('registered prefill waves require mapped banks')
+         self.keep_prefill=os.environ.get('STRATA_W8_PUBLISH_PREFILL','0')=='1'
+         if self.keep_prefill and not self.device_pager:raise ValueError('prefill handoff requires device pager')
+         if not self.device_pager and not args.disable_cuda_graph:raise ValueError('host pager requires eager')
+@@ -115,8 +118,16 @@ class W8PagedLayer:
+             for lo in range(0,self.e,self.k):
+                 hi=min(lo+self.k,self.e);active=[e for e in range(lo,hi) if freq[e]];n=sum(freq[e] for e in active)
+                 if not n:continue
+-                for e in active:
+-                    for j in range(6):copy(j,e,e-lo)
++                if self.bulk_prefill:
++                    from .w8_registered_wave import copy_wave
++                    copy_wave(self.banks,self.fields,active,lo,self.k)
++                    misses += len(active)
++                    if admitted is not None:
++                        for expert in active:
++                            admitted[expert-lo] = expert
++                else:
++                    for e in active:
++                        for j in range(6):copy(j,e,e-lo)
+                 sizes=counts[lo:hi].long()
+                 if len(sizes)<self.k:sizes=torch.nn.functional.pad(sizes,(0,self.k-len(sizes)))
+                 def gmm(v,vs,j):
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_registered_wave.py b/python/sglang/srt/hardware_backend/npu/moe/w8_registered_wave.py
+new file mode 100644
+index 000000000..684382a75
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_registered_wave.py
+@@ -0,0 +1,29 @@
++"""Copy consecutive active physical rows from the pre-registered W8 banks."""
++from sglang.kernels.ops.moe import paged_experts_npu as paging
++
++
++def runs(experts):
++    start = end = experts[0]
++    for expert in experts[1:]:
++        if expert <= end:
++            raise ValueError('expert IDs must be strictly increasing')
++        if expert != end + 1:
++            yield start, end + 1
++            start = expert
++        end = expert
++    yield start, end + 1
++
++
++def copy_wave(banks, slots, experts, lo, capacity):
++    if len(banks) != 6 or len(slots) != 6 or not experts:
++        raise ValueError('incomplete W8 wave')
++    spans = list(runs(experts))
++    if experts[0] < lo or experts[-1] >= lo + capacity or any(not bank.registered for bank in banks):
++        raise ValueError('unregistered source or invalid W8 wave')
++    # The registered source stays immutable for the worker lifetime. All copies,
++    # the subsequent GMM and next wave use the same NPU stream.
++    for bank, slot in zip(banks, slots, strict=True):
++        for start, stop in spans:
++            paging.npu_copy_storage_h2d(slot, bank.tensor[start:stop], num_rows=stop-start,
++                                        slot_offset=start-lo, non_blocking=True)
++    return 6 * len(spans)

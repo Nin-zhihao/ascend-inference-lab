@@ -1,0 +1,38 @@
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+index acc3d2245..7623cb8cf 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+@@ -39,6 +39,9 @@ class W8PagedLayer:
+         self.k=k;self.layer=layer.layer_id; self.ctl=EagerSlots(k); self.fields=[];self.host=[]; self.files=[];self.views=[]; self.calls=0
+         self.device_pager=os.environ.get('STRATA_W8_DEVICE_PAGER','0')=='1'
+         self.bulk_prefill = os.environ.get('STRATA_W8_REGISTERED_WAVE','0') == '1'
++        self.gather_prefill = os.environ.get('STRATA_W8_GATHER_WAVE','0') == '1'
++        if self.gather_prefill and (self.bulk_prefill or not self.device_pager):
++            raise ValueError('mapped gather prefill requires mapped banks and no registered-copy override')
+         if self.bulk_prefill and not self.device_pager:
+             raise ValueError('registered prefill waves require mapped banks')
+         self.keep_prefill=os.environ.get('STRATA_W8_PUBLISH_PREFILL','0')=='1'
+@@ -118,9 +121,20 @@ class W8PagedLayer:
+             for lo in range(0,self.e,self.k):
+                 hi=min(lo+self.k,self.e);active=[e for e in range(lo,hi) if freq[e]];n=sum(freq[e] for e in active)
+                 if not n:continue
+-                if self.bulk_prefill:
+-                    from .w8_registered_wave import copy_wave
+-                    copy_wave(self.banks,self.fields,active,lo,self.k)
++                if self.bulk_prefill or getattr(self,'gather_prefill',False):
++                    if self.bulk_prefill:
++                        from .w8_registered_wave import copy_wave
++                        copy_wave(self.banks,self.fields,active,lo,self.k)
++                    else:
++                        # Reuse the decode gather and fixed-address descriptors. active is
++                        # already known on the host in this uncaptured prefill path. All
++                        # writes, gather, GMM and subsequent descriptor reuse share the
++                        # consumer stream. Only count live entries; stale tails are ignored.
++                        m=len(active)
++                        self.src[:m].copy_(torch.tensor(active,dtype=torch.int32,device='cpu'))
++                        self.dst[:m].copy_(torch.tensor([e-lo for e in active],dtype=torch.int32,device='cpu'))
++                        self.cnt.fill_(m)
++                        compact_page_in(self.hosts,self.slots,self.widths,self.src,self.dst,self.cnt,layout=self.layout)
+                     misses += len(active)
+                     if admitted is not None:
+                         for expert in active:

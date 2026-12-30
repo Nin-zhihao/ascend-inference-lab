@@ -1,0 +1,58 @@
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/cpu_executor.py b/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/cpu_executor.py
+index 6d8260cee..78a91774f 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/cpu_executor.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/cpu_executor.py
+@@ -15,6 +15,8 @@ def quant(x):
+ 
+ class CpuInt8Executor:
+     def __init__(self, path, budget=64<<20, workers=4):
++        from .w8_router_input import router_input_quant
++        self.input_quant = router_input_quant if os.environ.get('STRATA_K_ROUTER_INPUT') == '1' else quant
+         self.store=ExpertStore(path);self.packs=OrderedDict();self.bytes=0;self.peak=0;self.budget=budget
+         self.lib=C.CDLL(str(Path(__file__).with_name('w8_kernel.so'))); self.lib.w8_isa_mask.restype=C.c_int
+         if self.lib.w8_isa_mask()&4==0:raise RuntimeError('This K candidate requires AVX-VNNI')
+@@ -43,7 +45,7 @@ class CpuInt8Executor:
+         if self.fn(inp.ctypes.data,w.ctypes.data,sums.ctypes.data,o.ctypes.data,w.shape[1],len(w),len(inp)):raise RuntimeError('VNNI dispatch rejected projection')
+         return (torch.from_numpy(o).float()*scale[:,None]*ws).bfloat16()
+     def run(self,layer,x,ids,cold):
+-        q,sc=quant(x); routes=torch.zeros((*ids.shape,x.shape[-1]),dtype=torch.float32); jobs=[]
++        q,sc=self.input_quant(x); routes=torch.zeros((*ids.shape,x.shape[-1]),dtype=torch.float32); jobs=[]
+         def task(loc,pack):
+             row,rank=loc;g,u=self.project(q[row],sc[row],pack[0]).float().chunk(2,-1);aq,asc=quant(torch.nn.functional.silu(g)*u);return row,rank,self.project(aq,asc,pack[1])
+         # At most workers live packs outside cache; drain before admitting more.
+@@ -51,4 +53,4 @@ class CpuInt8Executor:
+             jobs=[self.pool.submit(task,torch.where(ids==e),self.get(layer,e)) for e in cold[start:start+self.workers]]
+             for f in jobs:
+                 rows,ranks,value=f.result();routes[rows,ranks]=value.float()
+-        return routes
++        return routes
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_router_input.py b/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_router_input.py
+new file mode 100644
+index 000000000..bf7995940
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_router_input.py
+@@ -0,0 +1,24 @@
++"""TP1 W8 cold expert input quantization calibrated against 910B4-1's routed op."""
++import torch
++
++
++def router_input_quant(x):
++    if x.dtype != torch.bfloat16 or x.device.type != 'cpu' or x.ndim != 2:
++        raise ValueError('expected CPU BF16 token rows')
++    fp = x.float()
++    peak = fp.abs().amax(dim=1, keepdim=True)
++    scale = peak / 127.
++    normalized = fp / torch.where(scale == 0, 1., scale)
++    q = normalized.round().clamp(-128, 127).to(torch.int8)
++    # The complete signed BF16 mantissa/exponent sweep (table SHA 7ee24d63)
++    # differs from standard division at half-peak for these seven mantissas.
++    # Other exponents outside the calibrated normal range use standard division.
++    bits = peak.to(torch.bfloat16).view(torch.int16).int()
++    exponent = bits >> 7
++    mantissa = bits & 127
++    domain = (exponent >= 10) & (exponent <= 244)
++    up = ((mantissa == 20) | (mantissa == 21) | (mantissa == 50)) & domain
++    down = ((mantissa == 82) | (mantissa == 83) | (mantissa == 111) | (mantissa == 112)) & domain
++    half_peak = fp.abs() == peak * 0.5
++    corrected = torch.where(up, 64, 63).to(torch.int8) * fp.sign().to(torch.int8)
++    return torch.where(half_peak & (up | down), corrected, q), scale.flatten()

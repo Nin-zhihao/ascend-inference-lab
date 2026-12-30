@@ -1,0 +1,132 @@
+From 2cadef1b2a6630f3fc02d38a74b30f681d98c377 Mon Sep 17 00:00:00 2001
+From: Strata Experiment <strata@localhost>
+Date: Thu, 10 Dec 2026 09:44:52 +0800
+Subject: [PATCH] Bound W8 gather grid and fast-path fully resident routes
+
+---
+ .../sglang/kernels/ops/moe/compact_page_in.py | 21 ++++++++
+ .../sglang/kernels/ops/moe/eager_slots_w8.py  | 54 +++++++++++++++++++
+ python/sglang/kernels/ops/moe/fast_decide.py  | 22 ++++++++
+ 3 files changed, 97 insertions(+)
+ create mode 100644 python/sglang/kernels/ops/moe/compact_page_in.py
+ create mode 100644 python/sglang/kernels/ops/moe/eager_slots_w8.py
+ create mode 100644 python/sglang/kernels/ops/moe/fast_decide.py
+
+diff --git a/python/sglang/kernels/ops/moe/compact_page_in.py b/python/sglang/kernels/ops/moe/compact_page_in.py
+new file mode 100644
+index 000000000..ccd7f9f90
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/compact_page_in.py
+@@ -0,0 +1,21 @@
++"""Bound graph launch size independently of slot capacity; dynamic trip count from device."""
++import triton
++import triton.language as tl
++
++@triton.jit
++def _rows(host_ptr, destination_ptr, src, dst, count, WORDS:tl.constexpr, BLOCK:tl.constexpr):
++    n=tl.load(count)
++    tiles:tl.constexpr=WORDS//BLOCK
++    for task in range(tl.program_id(0),n*tiles,tl.num_programs(0)):
++        row=task//tiles; tile=task%tiles
++        expert=tl.load(src+row).to(tl.int64); slot=tl.load(dst+row).to(tl.int64)
++        hs=tl.load(host_ptr).to(tl.pointer_type(tl.int32)); ds=tl.load(destination_ptr).to(tl.pointer_type(tl.int32))
++        offset=tile*BLOCK+tl.arange(0,BLOCK)
++        tl.store(ds+slot*WORDS+offset,tl.load(hs+expert*WORDS+offset))
++
++
++def compact_page_in(host,dest,width,src,dst,count,layout):
++    for i,(words,word_bytes) in enumerate(layout):
++        if word_bytes!=4 or words<1: raise ValueError('only aligned int32 rows are supported')
++        block=min(4096,words&-words)
++        _rows[(min(32,src.numel()*(words//block)),)](host[i:i+1],dest[i:i+1],src,dst,count,words,block)
+diff --git a/python/sglang/kernels/ops/moe/eager_slots_w8.py b/python/sglang/kernels/ops/moe/eager_slots_w8.py
+new file mode 100644
+index 000000000..8ab52c821
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/eager_slots_w8.py
+@@ -0,0 +1,54 @@
++"""Ordered eager admission for TP1 W8 paging. One consumer stream per layer."""
++from dataclasses import dataclass
++
++@dataclass(frozen=True)
++class Wave:
++    routes: tuple
++    experts: tuple
++
++
++def split_waves(ids,capacity,expert_count):
++    if capacity<=0:raise ValueError('no slots')
++    waves=[]; indices=[];seen={}
++    for i,e in enumerate(ids):
++        if e==-1:continue
++        if not 0<=e<expert_count:raise ValueError(f'bad expert {e}')
++        if e not in seen and len(seen)==capacity:
++            waves.append(Wave(tuple(indices),tuple(seen)));indices=[];seen={}
++        indices.append(i);seen[e]=None
++    if indices:waves.append(Wave(tuple(indices),tuple(seen)))
++    return waves
++
++
++class EagerSlots:
++    """Publish a slot only after all six fields finish; reject old leases on errors."""
++    def __init__(self,capacity):
++        self.owners=[None]*capacity;self.generations=[0]*capacity;self.epoch=0;self.ages=[0]*capacity
++
++    def acquire(self,experts,copy_one,finish):
++        self.validate({})
++        wanted=set(experts)
++        if len(wanted)!=len(experts) or len(wanted)>len(self.owners): raise ValueError('bad wave')
++        self.epoch+=1;ready={e:i for i,e in enumerate(self.owners) if e in wanted}
++        pending=[]
++        for e in experts:
++            if e in ready:continue
++            v=min((i for i in range(len(self.owners)) if self.owners[i] not in wanted and all(i!=j for j,_ in pending)),key=lambda i:(self.owners[i] is not None,self.ages[i],i))
++            self.owners[v]=None;self.generations[v]+=1;pending.append((v,e))
++        try:
++            for v,e in pending:
++                for field in range(6):copy_one(field,e,v)
++            if pending:finish()
++        except BaseException:
++            # Never reuse the failed instance; its owner must drain pending device work.
++            # If synchronization itself fails the owner must discard the whole executor.
++            self.poisoned=True
++            raise
++        for v,e in pending:self.owners[v]=e;ready[e]=v
++        for v in ready.values():self.ages[v]=self.epoch
++        return {e:(v,self.generations[v]) for e,v in ready.items()}
++
++    def validate(self,leases):
++        if getattr(self,'poisoned',False):raise RuntimeError('discard failed layer executor')
++        for e,(v,g) in leases.items():
++            if self.owners[v]!=e or self.generations[v]!=g:raise RuntimeError('stale expert slot')
+diff --git a/python/sglang/kernels/ops/moe/fast_decide.py b/python/sglang/kernels/ops/moe/fast_decide.py
+new file mode 100644
+index 000000000..2c9376058
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/fast_decide.py
+@@ -0,0 +1,22 @@
++"""Complete-hit shortcut; misses use the exact pinned LRU fallback."""
++import triton
++import triton.language as tl
++from .paged_experts_npu_policy import _apply_lru
++
++@triton.jit
++def fast_decide(Topk,Weights,Step,SlotExpert,ExpertSlot,SlotLastuse,Src,Dst,Count,RunIds,RunW,T:tl.constexpr,E:tl.constexpr,K:tl.constexpr,BLOCK_T:tl.constexpr,BLOCK_K:tl.constexpr):
++    idx=tl.arange(0,BLOCK_T)
++    ids=tl.load(Topk+idx,mask=idx<T,other=-1).to(tl.int32)
++    valid=(ids>=0)&(ids<E)
++    slots=tl.load(ExpertSlot+tl.where(valid,ids,0),mask=valid,other=-1)
++    if tl.max(tl.where(valid & (slots<0),1,0),0)==0:
++        now=tl.load(Step)+1
++        # All duplicate route lanes write the same timestamp; atomic max also
++        # preserves deterministic replacement age when the next step misses.
++        tl.atomic_max(SlotLastuse+tl.maximum(slots,0),now+tl.zeros((BLOCK_T,),tl.int32),mask=valid,sem='relaxed')
++        tl.store(Step,now);tl.store(Count,0)
++    else:
++        _apply_lru(Topk,Step,SlotExpert,ExpertSlot,SlotLastuse,Src,Dst,Count,T,E,K,BLOCK_K)
++    mapped=tl.load(ExpertSlot+tl.where(valid,ids,0),mask=valid,other=-1);active=valid&(mapped>=0)
++    w=tl.load(Weights+idx,mask=idx<T,other=0.)
++    tl.store(RunIds+idx,tl.where(active,mapped,0),mask=idx<T);tl.store(RunW+idx,tl.where(active,w,0.),mask=idx<T)
+-- 
+2.43.0
+

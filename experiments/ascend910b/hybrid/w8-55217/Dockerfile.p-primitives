@@ -1,0 +1,6 @@
+# The build script supplies a verified local alias for the immutable B0 image ID.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+ARG PAGING_SHA
+LABEL org.strata.paging-source=${PAGING_SHA} org.strata.paging-stage="arch22-primitives"
+COPY paged_experts_npu.py paged_experts_npu_policy.py paged_experts_npu_gather.py acl_mapped_rows.py /sgl-workspace/sglang/python/sglang/kernels/ops/moe/

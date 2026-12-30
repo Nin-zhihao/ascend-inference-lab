@@ -1,0 +1,44 @@
+From d13f404986dd6d9e3b174a9be5fda4c34f918baa Mon Sep 17 00:00:00 2001
+From: Strata Experiment <strata@localhost>
+Date: Thu, 10 Dec 2026 12:08:25 +0800
+Subject: [PATCH] Seed a verified common hot set before the first hybrid
+ decision
+
+---
+ .../srt/hardware_backend/npu/moe/w8_hybrid_layer.py | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py b/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py
+index 513f97015..207eda7f8 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py
+@@ -5,7 +5,7 @@ from dataclasses import dataclass
+ import hashlib,json,math,os
+ from pathlib import Path
+ import torch
+-from .w8_paged_layer import W8PagedLayer,native
++from .w8_paged_layer import W8PagedLayer,native,staging
+ from .strata_cpu.cpu_executor import CpuInt8Executor
+ from .hybrid_policy_w8 import FrozenSelector,Signal
+ 
+@@ -40,6 +40,17 @@ class W8HybridLayer(W8PagedLayer):
+                 selector=FrozenSelector(table)
+             _SHARED=(executor,ThreadPoolExecutor(1),selector,calibration)
+         self.cpu,self.dispatch,self.selector,self.calibration=_SHARED;self.previous='P';self.steps=0
++        self.initialized_hot=False
++        # All arms start with the same explicitly frozen placement, including short first requests.
++        policy_path=Path('/strata-policy.json');raw=policy_path.read_bytes();sha=hashlib.sha256(raw).hexdigest()
++        if sha!=os.environ.get('STRATA_H_PLACEMENT_SHA256'):raise ValueError('initial placement SHA mismatch')
++        rank=json.loads(raw)['rankings'][str(self.layer)]
++        if sorted(rank)!=list(range(self.e)):raise ValueError('not a complete expert permutation')
++        from sglang.kernels.ops.moe import paged_experts_npu as paging
++        def load_field(j,e,v):
++            row=self.host[j][e];buf=staging()[:row.numel()];buf.copy_(row);paging.npu_copy_storage_h2d(self.fields[j],buf.view(1,-1),num_rows=1,slot_offset=v)
++        lease=self.ctl.acquire(rank[:k],load_field,torch.npu.synchronize);self.ctl.validate(lease);self.initialized_hot=True
++        print(f'STRATA_H_INIT layer={self.layer} hot={k} placement_sha={sha} return_mode={self.return_mode} policy={self.policy}',flush=True)
+     def __call__(self,x,topk):
+         ids=topk.topk_ids.int();weights=topk.topk_weights
+         # All paths operate on the same weights. Prefill/large steps retain global
+-- 
+2.43.0
+

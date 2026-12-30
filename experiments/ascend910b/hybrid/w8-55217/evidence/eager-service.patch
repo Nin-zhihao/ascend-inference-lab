@@ -1,0 +1,114 @@
+From b153c376261545d419a86930cdb21c660313e340 Mon Sep 17 00:00:00 2001
+From: Strata Experiment <strata@localhost>
+Date: Thu, 10 Dec 2026 09:53:37 +0800
+Subject: [PATCH] Connect bounded eager W8 paging to actual ModelSlim MoE
+ layers
+
+---
+ .../npu/moe/w8_paged_layer.py                 | 52 +++++++++++++++++++
+ .../srt/layers/moe/fused_moe_triton/layer.py  |  5 ++
+ .../quantization/modelslim/modelslim.py       |  6 +++
+ 3 files changed, 63 insertions(+)
+ create mode 100644 python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+new file mode 100644
+index 000000000..3d15f6e99
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+@@ -0,0 +1,52 @@
++"""Opt-in single-device ModelSlim W8 paging. Bounded file-backed host storage, eager only."""
++import json, mmap, os, shutil
++from pathlib import Path
++import torch
++from sglang.kernels.ops.moe import paged_experts_npu as p
++from sglang.kernels.ops.moe.eager_slots_w8 import EagerSlots
++from sglang.srt.runtime_context import get_server_args
++
++FIELDS=('w13_weight','w13_weight_scale','w13_weight_offset','w2_weight','w2_weight_scale','w2_weight_offset')
++
++def native(x, ids, weights, fields):
++    n=fields[0].shape[0];ops=torch.ops.npu
++    q,idx,counts,scale=ops.npu_moe_init_routing_v2(x,ids,active_num=ids.numel(),expert_num=n,expert_tokens_num_type=1,expert_tokens_num_flag=True,active_expert_range=[0,n],quant_mode=1)
++    counts=counts.to(torch.int64)
++    def project(q,scale,w,s):
++        return ops.npu_grouped_matmul([q],[w],scale=[s],per_token_scale=[scale],group_list=counts,split_item=2,group_type=0,group_list_type=1,output_dtype=x.dtype)[0]
++    gu=project(q,scale,fields[0],fields[1]);aq,asc=ops.npu_dequant_swiglu_quant(gu,quant_mode=1,activate_left=True)
++    down=project(aq,asc,fields[3],fields[4]);return ops.npu_moe_finalize_routing(down,skip1=None,skip2=None,bias=None,scales=weights.to(x.dtype),expanded_src_to_dst_row=idx,export_for_source_row=ids,drop_pad_mode=2)
++
++class W8PagedLayer:
++    def __init__(self,layer,k):
++        args=get_server_args();assert args.tp_size==1 and args.ep_size==1 and not args.speculative_algorithm and args.disable_cuda_graph
++        assert type(layer.w13_scheme).__name__==type(layer.w2_scheme).__name__=='ModelSlimW8A8Int8MoE'
++        self.k=k;self.layer=layer.layer_id; self.ctl=EagerSlots(k); self.fields=[];self.host=[]; self.files=[];self.views=[]; self.calls=0
++        fields=[getattr(layer,f).detach() for f in FIELDS];self.e=fields[0].shape[0];widths=[p.npu_row_nbytes(f) for f in fields];self.bytes=sum(widths)
++        if not (0<k<self.e==256 and widths==[2097152,2048,4096,1048576,4096,8192]):raise ValueError((k,self.e,widths))
++        root=Path('/strata-store'); need=self.e*self.bytes
++        if shutil.disk_usage(root).free<need+2**30:raise MemoryError('host-store volume reserve')
++        for name,f,width in zip(FIELDS,fields,widths):
++            fh=(root/f'{self.layer}-{name}.nzrow').open('x+b');fh.truncate(width*self.e);view=mmap.mmap(fh.fileno(),0);host=torch.frombuffer(view,dtype=torch.uint8).reshape(self.e,width)
++            self.files.append(fh);self.views.append(view);self.host.append(host)
++            p.npu_copy_storage_d2h(host,f);view.flush();view.madvise(mmap.MADV_DONTNEED);os.posix_fadvise(fh.fileno(),0,0,os.POSIX_FADV_DONTNEED)
++            fmt=p.get_npu_format(f);slot=p.npu_alloc_opaque_slot_table((k,*f.shape[1:]),f.dtype,f.device,fmt) if fmt==29 else torch.empty_like(f[:k]); assert p.npu_row_nbytes(slot)==width
++            setattr(layer,name,torch.nn.Parameter(slot,requires_grad=False));self.fields.append(slot)
++        print(f'STRATA_STORE layer={self.layer} slots={k} bytes={need} backend=acl_sync_mmap',flush=True)
++
++    def __call__(self,x,topk):
++        ids=topk.topk_ids.int();weights=topk.topk_weights; flat=ids.detach().cpu().flatten().tolist();distinct=list(dict.fromkeys(flat));assert min(distinct)>=0 and max(distinct)<self.e
++        misses=0;ys=None
++        def copy(j,e,v):
++            nonlocal misses
++            p.npu_copy_storage_h2d(self.fields[j],self.host[j][e:e+1],num_rows=1,slot_offset=v)
++            misses+=int(j==0)
++        for start in range(0,len(distinct),self.k):
++            group=distinct[start:start+self.k]; lease=self.ctl.acquire(group,copy,torch.npu.synchronize);self.ctl.validate(lease)
++            lut=torch.tensor([lease[e][0] if e in lease else -1 for e in range(self.e)],dtype=torch.int32,device=x.device);remap=lut[ids.long()];mask=remap>=0
++            y=native(x,remap.clamp_min(0),weights.masked_fill(~mask,0),self.fields)
++            if len(distinct)<=self.k:ys=y
++            else:ys=y.float() if ys is None else ys+y.float()
++        self.calls+=1
++        if self.layer==0 and (self.calls<=10 or self.calls%64==0):print(f'STRATA_FORWARD layer=0 call={self.calls} rows={len(x)} misses={misses} bytes={misses*self.bytes} backend=acl_sync_mmap',flush=True)
++        return ys.to(x.dtype)
+diff --git a/python/sglang/srt/layers/moe/fused_moe_triton/layer.py b/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+index 739ad7958..c5d3bc4d1 100644
+--- a/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
++++ b/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+@@ -1565,6 +1565,11 @@ class FusedMoE(torch.nn.Module):
+         topk_output: TopKOutput,
+         pre_quant_input: Optional[Tuple] = None,
+     ):
++        paged = getattr(self, "_strata_paged", None)
++        if paged is not None:
++            if pre_quant_input is not None:
++                raise ValueError("Strata eager W8 requires original BF16 activations")
++            return paged(hidden_states, topk_output)
+         origin_hidden_states_dim = hidden_states.shape[-1]
+         assert self.quant_method is not None
+ 
+diff --git a/python/sglang/srt/layers/quantization/modelslim/modelslim.py b/python/sglang/srt/layers/quantization/modelslim/modelslim.py
+index 338cee224..4d2686800 100644
+--- a/python/sglang/srt/layers/quantization/modelslim/modelslim.py
++++ b/python/sglang/srt/layers/quantization/modelslim/modelslim.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
+ from types import MappingProxyType
+ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple, Union, cast
+ 
+@@ -538,6 +539,11 @@ class ModelSlimFusedMoEMethod(FusedMoEMethodBase):
+     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+         layer.w13_scheme.process_weights_after_loading(layer)
+         layer.w2_scheme.process_weights_after_loading(layer)
++        slots = os.environ.get("STRATA_W8_PAGED_SLOTS")
++        if slots:
++            from sglang.srt.hardware_backend.npu.moe.w8_paged_layer import W8PagedLayer
++            layer._strata_paged = W8PagedLayer(layer, int(slots))
++
+ 
+     def create_weights(
+         self,
+-- 
+2.43.0
+

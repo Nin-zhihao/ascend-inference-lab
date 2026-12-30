@@ -1,0 +1,47 @@
+From 0787df7010b5c7033b914b2fb4ec497168ab9a3f Mon Sep 17 00:00:00 2001
+From: Strata experiment <strata@localhost>
+Date: Thu, 10 Dec 2026 13:28:03 +0800
+Subject: [PATCH] Load a frozen graph-safe per-layer W8 capacity within a fixed
+ total budget
+
+---
+ .../srt/hardware_backend/npu/moe/w8_paged_layer.py    |  4 ++++
+ .../srt/hardware_backend/npu/moe/w8_slot_schedule.py  | 11 +++++++++++
+ 2 files changed, 15 insertions(+)
+ create mode 100644 python/sglang/srt/hardware_backend/npu/moe/w8_slot_schedule.py
+
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+index 2e50dfe7e..53feeec27 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+@@ -32,6 +32,10 @@ class W8PagedLayer:
+     def __init__(self,layer,k):
+         args=get_server_args();assert args.tp_size==1 and args.ep_size==1 and not args.speculative_algorithm 
+         assert type(layer.w13_scheme).__name__==type(layer.w2_scheme).__name__=='ModelSlimW8A8Int8MoE'
++        schedule=os.environ.get('STRATA_W8_SLOT_PLAN')
++        if schedule:
++            from .w8_slot_schedule import read_schedule
++            k=read_schedule(schedule,os.environ.get('STRATA_W8_SLOT_PLAN_SHA256'),k)[layer.layer_id]
+         self.k=k;self.layer=layer.layer_id; self.ctl=EagerSlots(k); self.fields=[];self.host=[]; self.files=[];self.views=[]; self.calls=0
+         self.device_pager=os.environ.get('STRATA_W8_DEVICE_PAGER','0')=='1'
+         self.keep_prefill=os.environ.get('STRATA_W8_PUBLISH_PREFILL','0')=='1'
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_slot_schedule.py b/python/sglang/srt/hardware_backend/npu/moe/w8_slot_schedule.py
+new file mode 100644
+index 000000000..676cc9cc4
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_slot_schedule.py
+@@ -0,0 +1,11 @@
++"""Frozen per-layer W8 slot budget; this changes weight slots only, never KV budget."""
++import hashlib,json
++from pathlib import Path
++
++CHECKPOINT='375cade0403985c0d95be2225cde65e6c71770734254345de1d918e9c68da038'
++def read_schedule(path,digest,base_k):
++    raw=Path(path).read_bytes()
++    if len(raw)>16384 or hashlib.sha256(raw).hexdigest()!=digest:raise ValueError('capacity schedule digest mismatch')
++    cfg=json.loads(raw);v=cfg['slots']
++    if (cfg['version']!=1 or cfg['objective']!='page_miss_rows' or cfg['fit_split']!='tune' or cfg['checkpoint_index_sha']!=CHECKPOINT or base_k!=160 or len(v)!=40 or sum(v)!=40*base_k or any(type(k) is not int or k not in (128,144,160,176,192) for k in v)):raise ValueError('invalid fixed W8 capacity plan')
++    return v
+-- 
+2.43.0
+

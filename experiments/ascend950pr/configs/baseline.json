@@ -1,0 +1,11 @@
+{
+  "container": "vllm-dsv4-dspark",
+  "model": "dsv4",
+  "root": "/data/models/DeepSeek-V4-Flash-DSpark",
+  "url": "http://127.0.0.1:8000",
+  "inputs_k": [1, 2, 4, 8, 32, 64, 128, 256],
+  "concurrency": [1, 2, 4, 8, 16, 32, 64],
+  "output": 1024,
+  "seed": 9502026,
+  "smoke": ["A01", "A02", "D01", "E01", "G01", "H01"]
+}

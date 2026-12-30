@@ -1,0 +1,99 @@
+From 9d67e7b12bf9e58a39a214cd9e4bf0a8a649d784 Mon Sep 17 00:00:00 2001
+From: Strata experiment <strata@localhost>
+Date: Thu, 10 Dec 2026 13:30:20 +0800
+Subject: [PATCH] Stage pageable W8 expert rows through a bounded
+ event-protected two-entry ring
+
+---
+ .../npu/moe/w8_paged_layer.py                 | 14 ++++++--
+ .../hardware_backend/npu/moe/w8_stage_ring.py | 34 +++++++++++++++++++
+ 2 files changed, 45 insertions(+), 3 deletions(-)
+ create mode 100644 python/sglang/srt/hardware_backend/npu/moe/w8_stage_ring.py
+
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+index 53feeec27..fb455a12b 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+@@ -41,6 +41,11 @@ class W8PagedLayer:
+         self.keep_prefill=os.environ.get('STRATA_W8_PUBLISH_PREFILL','0')=='1'
+         if self.keep_prefill and not self.device_pager:raise ValueError('prefill handoff requires device pager')
+         if not self.device_pager and not args.disable_cuda_graph:raise ValueError('host pager requires eager')
++        self.ring=None
++        if os.environ.get('STRATA_W8_STAGE_RING','0')=='1':
++            if self.device_pager:raise ValueError('stage ring is only for the eager host pager')
++            from .w8_stage_ring import get_ring
++            self.ring=get_ring()
+         self.banks=[]
+         from .w8_contract import validate_w8
+         fields=[getattr(layer,f).detach() for f in FIELDS];self.e=fields[0].shape[0]
+@@ -72,7 +77,7 @@ class W8PagedLayer:
+             vec=lambda vals,dt=torch.int32:torch.tensor(vals,device=dev,dtype=dt)
+             self.src=vec([0]*k);self.dst=torch.empty_like(self.src);self.cnt=vec([0]);self.se=vec([-1]*k);self.es=vec([-1]*self.e);self.ages=vec([0]*k);self.step=vec([0])
+             self.hosts=vec([b.dva for b in self.banks],torch.int64);self.slots=vec([w.untyped_storage().data_ptr() for w in self.fields],torch.int64);self.widths=vec(widths,torch.int64);self.layout=[(w//4,4) for w in widths]
+-        print(f'STRATA_STORE layer={self.layer} slots={k} bytes={need} backend={"acl_mapped_device" if self.device_pager else "acl_sync_mmap"}',flush=True)
++        print(f'STRATA_STORE layer={self.layer} slots={k} bytes={need} backend={"acl_mapped_device" if self.device_pager else ("acl_ring_async" if self.ring is not None else "acl_sync_mmap")}',flush=True)
+ 
+     def __call__(self,x,topk):
+         ids=topk.topk_ids.int();weights=topk.topk_weights
+@@ -90,7 +95,10 @@ class W8PagedLayer:
+         misses=0;ys=None
+         def copy(j,e,v):
+             nonlocal misses
+-            row=self.host[j][e]; buf=staging()[:row.numel()]; buf.copy_(row); p.npu_copy_storage_h2d(self.fields[j],buf.view(1,-1),num_rows=1,slot_offset=v)
++            if self.ring is not None:
++                if j==0:self.ring.enqueue(self.host,self.fields,e,v)
++            else:
++                row=self.host[j][e]; buf=staging()[:row.numel()]; buf.copy_(row); p.npu_copy_storage_h2d(self.fields[j],buf.view(1,-1),num_rows=1,slot_offset=v)
+             if j==5 and admitted is not None:admitted[v]=e
+             misses+=int(j==0)
+         if len(distinct)<=self.k:
+@@ -122,5 +130,5 @@ class W8PagedLayer:
+             from .w8_prefill_ownership import publish
+             publish(self,admitted)
+         self.calls+=1
+-        if self.layer==0 and (self.calls<=10 or self.calls%64==0):print(f'STRATA_FORWARD layer=0 call={self.calls} rows={len(x)} misses={misses} bytes={misses*self.bytes} backend=acl_sync_mmap retained={sum(e>=0 for e in admitted) if admitted is not None else 0}',flush=True)
++        if self.layer==0 and (self.calls<=10 or self.calls%64==0):print(f'STRATA_FORWARD layer=0 call={self.calls} rows={len(x)} misses={misses} bytes={misses*self.bytes} backend={"acl_ring_async" if self.ring is not None else "acl_sync_mmap"} retained={sum(e>=0 for e in admitted) if admitted is not None else 0}',flush=True)
+         return ys.to(x.dtype)
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_stage_ring.py b/python/sglang/srt/hardware_backend/npu/moe/w8_stage_ring.py
+new file mode 100644
+index 000000000..01fcdfc27
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_stage_ring.py
+@@ -0,0 +1,34 @@
++"""Bounded pinned host staging for six-field ACL copies on the consumer stream."""
++import torch
++from sglang.kernels.ops.moe import paged_experts_npu as paging
++WIDTHS=(2097152,2048,4096,1048576,4096,8192)
++
++class StagedRows:
++    def __init__(self):
++        # One shared ring per worker, never per-layer. No conversion/repacking.
++        self.storage=torch.empty((2,sum(WIDTHS)),dtype=torch.uint8,pin_memory=True)
++        self.events=[torch.npu.Event() for _ in range(2)];self.busy=[False,False];self.next=0;self.poisoned=False;self.waits=0;self.submits=0
++    def enqueue(self,hosts,slots,expert,victim):
++        if self.poisoned:raise RuntimeError('discard failed W8 staging ring')
++        i=self.next;self.next=1-i;stream=torch.npu.current_stream(slots[0].device)
++        try:
++            if self.busy[i]:
++                if not self.events[i].query():self.waits+=1;self.events[i].synchronize()
++                self.busy[i]=False
++            offset=0
++            for src,dst,w in zip(hosts,slots,WIDTHS,strict=True):
++                row=src[expert];assert row.dtype==torch.uint8 and row.numel()==w
++                buf=self.storage[i,offset:offset+w];buf.copy_(row);offset+=w
++                paging.npu_copy_storage_h2d(dst,buf.view(1,-1),slot_offset=victim,num_rows=1,non_blocking=True);self.submits+=1
++            self.events[i].record(stream);self.busy[i]=True
++        except BaseException:
++            self.poisoned=True
++            # Previous fields may already be queued; the buffers remain owned by
++            # the poisoned ring. Never reuse their contents on an error path.
++            raise
++
++_RING=None
++def get_ring():
++    global _RING
++    if _RING is None:_RING=StagedRows()
++    return _RING
+-- 
+2.43.0
+

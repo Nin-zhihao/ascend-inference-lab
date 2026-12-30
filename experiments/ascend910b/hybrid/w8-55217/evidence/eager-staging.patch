@@ -1,0 +1,60 @@
+From c9e8c3691d7a14e2c3c36e3625bfadc2feda9529 Mon Sep 17 00:00:00 2001
+From: Strata Experiment <strata@localhost>
+Date: Thu, 10 Dec 2026 10:02:52 +0800
+Subject: [PATCH] Stage physical NZ rows through a shared 8 MiB pinned buffer
+
+---
+ .../hardware_backend/npu/moe/w8_paged_layer.py   | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+index 3d15f6e99..59cefbda7 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+@@ -1,6 +1,7 @@
+ """Opt-in single-device ModelSlim W8 paging. Bounded file-backed host storage, eager only."""
+ import json, mmap, os, shutil
+ from pathlib import Path
++import acl
+ import torch
+ from sglang.kernels.ops.moe import paged_experts_npu as p
+ from sglang.kernels.ops.moe.eager_slots_w8 import EagerSlots
+@@ -17,6 +18,12 @@ def native(x, ids, weights, fields):
+     gu=project(q,scale,fields[0],fields[1]);aq,asc=ops.npu_dequant_swiglu_quant(gu,quant_mode=1,activate_left=True)
+     down=project(aq,asc,fields[3],fields[4]);return ops.npu_moe_finalize_routing(down,skip1=None,skip2=None,bias=None,scales=weights.to(x.dtype),expanded_src_to_dst_row=idx,export_for_source_row=ids,drop_pad_mode=2)
+ 
++_STAGING=None
++def staging():
++    global _STAGING
++    if _STAGING is None: _STAGING=torch.empty(8<<20,dtype=torch.uint8,pin_memory=True)
++    return _STAGING
++
+ class W8PagedLayer:
+     def __init__(self,layer,k):
+         args=get_server_args();assert args.tp_size==1 and args.ep_size==1 and not args.speculative_algorithm and args.disable_cuda_graph
+@@ -29,7 +36,12 @@ class W8PagedLayer:
+         for name,f,width in zip(FIELDS,fields,widths):
+             fh=(root/f'{self.layer}-{name}.nzrow').open('x+b');fh.truncate(width*self.e);view=mmap.mmap(fh.fileno(),0);host=torch.frombuffer(view,dtype=torch.uint8).reshape(self.e,width)
+             self.files.append(fh);self.views.append(view);self.host.append(host)
+-            p.npu_copy_storage_d2h(host,f);view.flush();view.madvise(mmap.MADV_DONTNEED);os.posix_fadvise(fh.fileno(),0,0,os.POSIX_FADV_DONTNEED)
++            torch.npu.current_stream().synchronize(); buf=staging(); total=host.numel(); base=f.untyped_storage().data_ptr()
++            for pos in range(0,total,len(buf)):
++                count=min(total-pos,len(buf)); rc=acl.rt.memcpy(buf.data_ptr(),len(buf),base+pos,count,2)
++                if rc: raise RuntimeError(f"physical D2H chunk {pos} failed: {rc}")
++                host.view(-1)[pos:pos+count].copy_(buf[:count])
++            view.flush();view.madvise(mmap.MADV_DONTNEED);os.posix_fadvise(fh.fileno(),0,0,os.POSIX_FADV_DONTNEED)
+             fmt=p.get_npu_format(f);slot=p.npu_alloc_opaque_slot_table((k,*f.shape[1:]),f.dtype,f.device,fmt) if fmt==29 else torch.empty_like(f[:k]); assert p.npu_row_nbytes(slot)==width
+             setattr(layer,name,torch.nn.Parameter(slot,requires_grad=False));self.fields.append(slot)
+         print(f'STRATA_STORE layer={self.layer} slots={k} bytes={need} backend=acl_sync_mmap',flush=True)
+@@ -39,7 +51,7 @@ class W8PagedLayer:
+         misses=0;ys=None
+         def copy(j,e,v):
+             nonlocal misses
+-            p.npu_copy_storage_h2d(self.fields[j],self.host[j][e:e+1],num_rows=1,slot_offset=v)
++            row=self.host[j][e]; buf=staging()[:row.numel()]; buf.copy_(row); p.npu_copy_storage_h2d(self.fields[j],buf.view(1,-1),num_rows=1,slot_offset=v)
+             misses+=int(j==0)
+         for start in range(0,len(distinct),self.k):
+             group=distinct[start:start+self.k]; lease=self.ctl.acquire(group,copy,torch.npu.synchronize);self.ctl.validate(lease)
+-- 
+2.43.0
+

@@ -1,0 +1,44 @@
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+index 7623cb8cf..401853e82 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+@@ -38,6 +38,9 @@ class W8PagedLayer:
+             k=read_schedule(schedule,os.environ.get('STRATA_W8_SLOT_PLAN_SHA256'),k)[layer.layer_id]
+         self.k=k;self.layer=layer.layer_id; self.ctl=EagerSlots(k); self.fields=[];self.host=[]; self.files=[];self.views=[]; self.calls=0
+         self.device_pager=os.environ.get('STRATA_W8_DEVICE_PAGER','0')=='1'
++        self.decode_waves = os.environ.get('STRATA_W8_DECODE_WAVES','0')=='1'
++        if self.decode_waves and not self.device_pager:
++            raise ValueError('short token waves require device paging')
+         self.bulk_prefill = os.environ.get('STRATA_W8_REGISTERED_WAVE','0') == '1'
+         self.gather_prefill = os.environ.get('STRATA_W8_GATHER_WAVE','0') == '1'
+         if self.gather_prefill and (self.bulk_prefill or not self.device_pager):
+@@ -85,13 +88,25 @@ class W8PagedLayer:
+             self.hosts=vec([b.dva for b in self.banks],torch.int64);self.slots=vec([w.untyped_storage().data_ptr() for w in self.fields],torch.int64);self.widths=vec(widths,torch.int64);self.layout=[(w//4,4) for w in widths]
+         print(f'STRATA_STORE layer={self.layer} slots={k} bytes={need} backend={"acl_mapped_device" if self.device_pager else ("acl_ring_async" if self.ring is not None else "acl_sync_mmap")}',flush=True)
+ 
++    def _device_wave(self,x,ids,weights):
++        T=ids.numel();rid=torch.empty_like(ids);rw=torch.empty_like(weights)
++        fast_decide[(1,)](ids,weights,self.step,self.se,self.es,self.ages,self.src,self.dst,self.cnt,rid,rw,T=T,E=self.e,K=self.k,BLOCK_T=1<<(T-1).bit_length(),BLOCK_K=1<<(self.k-1).bit_length())
++        compact_page_in(self.hosts,self.slots,self.widths,self.src,self.dst,self.cnt,layout=self.layout)
++        return native(x,rid,rw,self.fields)
++
+     def __call__(self,x,topk):
+         ids=topk.topk_ids.int();weights=topk.topk_weights
+         if self.device_pager and 0<ids.numel()<=self.k:
+-            T=ids.numel();rid=torch.empty_like(ids);rw=torch.empty_like(weights)
+-            fast_decide[(1,)](ids,weights,self.step,self.se,self.es,self.ages,self.src,self.dst,self.cnt,rid,rw,T=T,E=self.e,K=self.k,BLOCK_T=1<<(T-1).bit_length(),BLOCK_K=1<<(self.k-1).bit_length())
+-            compact_page_in(self.hosts,self.slots,self.widths,self.src,self.dst,self.cnt,layout=self.layout)
+-            return native(x,rid,rw,self.fields)
++            return self._device_wave(x,ids,weights)
++        if getattr(self,'decode_waves',False) and 0<len(x)<=16 and ids.shape[1]<=self.k:
++            # All ranks for one token stay together. Each fixed wave performs
++            # native ordered finalize before the same stream can reuse its slots.
++            limit=self.k//ids.shape[1]
++            outputs=[]
++            for start in range(0,len(x),limit):
++                end=min(start+limit,len(x))
++                outputs.append(self._device_wave(x[start:end],ids[start:end],weights[start:end]))
++            return torch.cat(outputs,dim=0)
+         if self.device_pager:
+             # Host-driven prefill overwrites slots. Invalidate BOTH ownership views
+             # before using this path; the next captured decode must see no stale IDs.

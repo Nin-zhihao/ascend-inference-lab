@@ -1,0 +1,5 @@
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+ARG SOURCE_SHA
+LABEL org.strata.source=${SOURCE_SHA} org.strata.backend="acl_mapped_device"
+COPY python/ /sgl-workspace/sglang/python/

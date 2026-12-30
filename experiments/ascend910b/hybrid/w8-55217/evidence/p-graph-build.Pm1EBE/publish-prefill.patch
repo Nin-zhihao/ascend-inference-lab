@@ -1,0 +1,79 @@
+From 5711b23ed5d25bf6a26f42727622235627466417 Mon Sep 17 00:00:00 2001
+From: Strata experiment <strata@localhost>
+Date: Thu, 10 Dec 2026 13:19:00 +0800
+Subject: [PATCH] Publish completed prefill slot ownership into the
+ fixed-address device pager
+
+---
+ .../npu/moe/w8_paged_layer.py                 |  9 +++++++-
+ .../npu/moe/w8_prefill_ownership.py           | 21 +++++++++++++++++++
+ 2 files changed, 29 insertions(+), 1 deletion(-)
+ create mode 100644 python/sglang/srt/hardware_backend/npu/moe/w8_prefill_ownership.py
+
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+index 5e7572d17..2e50dfe7e 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+@@ -34,6 +34,8 @@ class W8PagedLayer:
+         assert type(layer.w13_scheme).__name__==type(layer.w2_scheme).__name__=='ModelSlimW8A8Int8MoE'
+         self.k=k;self.layer=layer.layer_id; self.ctl=EagerSlots(k); self.fields=[];self.host=[]; self.files=[];self.views=[]; self.calls=0
+         self.device_pager=os.environ.get('STRATA_W8_DEVICE_PAGER','0')=='1'
++        self.keep_prefill=os.environ.get('STRATA_W8_PUBLISH_PREFILL','0')=='1'
++        if self.keep_prefill and not self.device_pager:raise ValueError('prefill handoff requires device pager')
+         if not self.device_pager and not args.disable_cuda_graph:raise ValueError('host pager requires eager')
+         self.banks=[]
+         from .w8_contract import validate_w8
+@@ -80,10 +82,12 @@ class W8PagedLayer:
+             # before using this path; the next captured decode must see no stale IDs.
+             self.se.fill_(-1);self.es.fill_(-1);self.ages.zero_();self.step.zero_();self.ctl=EagerSlots(self.k)
+         flat=ids.detach().cpu().flatten().tolist();distinct=list(dict.fromkeys(flat));assert min(distinct)>=0 and max(distinct)<self.e
++        admitted=[-1]*self.k if self.keep_prefill else None
+         misses=0;ys=None
+         def copy(j,e,v):
+             nonlocal misses
+             row=self.host[j][e]; buf=staging()[:row.numel()]; buf.copy_(row); p.npu_copy_storage_h2d(self.fields[j],buf.view(1,-1),num_rows=1,slot_offset=v)
++            if j==5 and admitted is not None:admitted[v]=e
+             misses+=int(j==0)
+         if len(distinct)<=self.k:
+             lease=self.ctl.acquire(distinct,copy,torch.npu.synchronize);self.ctl.validate(lease)
+@@ -110,6 +114,9 @@ class W8PagedLayer:
+                 results.append(gmm(aq,asc,3));base+=n
+             assert base==len(flat)
+             ys=ops.npu_moe_finalize_routing(torch.cat(results),skip1=None,skip2=None,bias=None,scales=weights.to(x.dtype),expanded_src_to_dst_row=idx,export_for_source_row=ids,drop_pad_mode=2)
++        if admitted is not None:
++            from .w8_prefill_ownership import publish
++            publish(self,admitted)
+         self.calls+=1
+-        if self.layer==0 and (self.calls<=10 or self.calls%64==0):print(f'STRATA_FORWARD layer=0 call={self.calls} rows={len(x)} misses={misses} bytes={misses*self.bytes} backend=acl_sync_mmap',flush=True)
++        if self.layer==0 and (self.calls<=10 or self.calls%64==0):print(f'STRATA_FORWARD layer=0 call={self.calls} rows={len(x)} misses={misses} bytes={misses*self.bytes} backend=acl_sync_mmap retained={sum(e>=0 for e in admitted) if admitted is not None else 0}',flush=True)
+         return ys.to(x.dtype)
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_prefill_ownership.py b/python/sglang/srt/hardware_backend/npu/moe/w8_prefill_ownership.py
+new file mode 100644
+index 000000000..431d0304f
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_prefill_ownership.py
+@@ -0,0 +1,21 @@
++"""Publish the six-field writes completed by the host fallback to the captured device LRU.
++
++The returned vectors describe physical slots, not a desired popularity placement. The
++caller starts empty on each host fallback. Ages mark all occupied slots equally new.
++"""
++def tables(owners,expert_count):
++    if not owners or len(owners)>expert_count:raise ValueError('bad slot count')
++    reverse=[-1]*expert_count
++    for slot,e in enumerate(owners):
++        if e==-1:continue
++        if not 0<=e<expert_count or reverse[e]!=-1:raise ValueError('invalid physical owner')
++        reverse[e]=slot
++    return list(owners),reverse,[int(e!=-1) for e in owners]
++
++def publish(obj,owners):
++    import torch
++    s,e,a=tables(owners,obj.e)
++    # Keep captured tensor/storage addresses. All publications and the next
++    # consumer use the caller's current NPU stream; no reader on another stream.
++    for dest,val in ((obj.se,s),(obj.es,e),(obj.ages,a)):dest.copy_(torch.tensor(val,dtype=dest.dtype))
++    obj.step.fill_(1);obj.cnt.zero_()
+-- 
+2.43.0
+

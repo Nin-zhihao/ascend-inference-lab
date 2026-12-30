@@ -1,0 +1,7 @@
+"""Summarize cgroup and service memory without counting reusable page cache as anonymous RSS."""
+import json,re,sys
+from pathlib import Path
+root=Path(sys.argv[1]); samples=[json.loads(line) for line in (root/'cgroup.jsonl').read_text().splitlines()]; assert samples
+peak=max(samples,key=lambda x:x['memory.current']); monitor=(root/'memory-samples.txt').read_text(); logs=(root/'server.log').read_text(errors='replace'); ready=(root/'npu-ready.txt').read_text(); ready_mib=int(re.search(r'0000:01:00\.0.*?(\d+)\s*/\s*65536',ready).group(1));hbm=[int(i) for i in re.findall(r'0000:01:00\.0.*?(\d+)\s*/\s*65536',monitor)]
+fields=[json.loads(l) for l in next(root.glob('experts-*.jsonl')).read_text().splitlines()];assert len(fields)==40 and {i['layer'] for i in fields}==set(range(40));assert all(len(i['fields'])==6 and all(v['shape'][0]==128 for v in i['fields'].values()) for i in fields)
+print(json.dumps(dict(samples=len(samples),cgroup_peak=max(i['memory.peak'] for i in samples),peak_observation=peak,peak_anon=max(i['anon'] for i in samples),min_host_available_kib=min(i['host_available_kib'] for i in samples),max_swap=max(i['memory.swap.current'] for i in samples),ready_mib=ready_mib,board_sample_max_mib=max(hbm),actual_resident_bytes=sum(v['storage_bytes'] for i in fields for v in i['fields'].values()),kv_tokens=re.findall(r'KV Cache is allocated.*?#tokens: (\d+)',logs),mamba_slots=re.findall(r'Mamba Cache is allocated.*?max_mamba_cache_size: (\d+)',logs)),indent=2))

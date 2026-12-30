@@ -1,0 +1,11 @@
+{
+  "arm": "E3",
+  "reference": "E1-o6ij9ss3",
+  "environment": {
+    "POOL_GIB": "2",
+    "LOCAL_MIB": "64",
+    "SSD_MIB": "1024",
+    "COLD_FILES": "1",
+    "LEASE_MS": "2000"
+  }
+}

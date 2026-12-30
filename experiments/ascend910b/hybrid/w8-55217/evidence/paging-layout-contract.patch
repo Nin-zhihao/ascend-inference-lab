@@ -1,0 +1,94 @@
+From 68f79d38ac6c98705761cb0bf26d12648049f447 Mon Sep 17 00:00:00 2001
+From: Strata Experiment <strata@localhost>
+Date: Thu, 10 Dec 2026 11:36:23 +0800
+Subject: [PATCH] Reject incompatible W8 physical layouts before mapping host
+ weights
+
+---
+ .../hardware_backend/npu/moe/w8_contract.py   | 24 +++++++++++++++++++
+ .../npu/moe/w8_paged_layer.py                 |  6 ++++-
+ test/manual/ascend/test_strata_w8_contract.py | 24 +++++++++++++++++++
+ 3 files changed, 53 insertions(+), 1 deletion(-)
+ create mode 100644 python/sglang/srt/hardware_backend/npu/moe/w8_contract.py
+ create mode 100644 test/manual/ascend/test_strata_w8_contract.py
+
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_contract.py b/python/sglang/srt/hardware_backend/npu/moe/w8_contract.py
+new file mode 100644
+index 000000000..5017d4cc6
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_contract.py
+@@ -0,0 +1,24 @@
++"""Fail closed before copying a single physical expert row; contract specific to frozen Qwen W8."""
++from dataclasses import dataclass
++from math import prod
++
++@dataclass(frozen=True)
++class PhysicalField:
++    name:str
++    tail:tuple
++    dtype:str
++    acl_format:int
++    element_bytes:int
++    @property
++    def row_bytes(self):return prod(self.tail)*self.element_bytes
++
++FIELDS_W8=(PhysicalField('w13_weight',(2048,1024),'torch.int8',29,1),PhysicalField('w13_weight_scale',(1024,),'torch.bfloat16',2,2),PhysicalField('w13_weight_offset',(1024,),'torch.float32',2,4),PhysicalField('w2_weight',(512,2048),'torch.int8',29,1),PhysicalField('w2_weight_scale',(2048,),'torch.bfloat16',2,2),PhysicalField('w2_weight_offset',(2048,),'torch.float32',2,4))
++
++def validate_w8(schemes, fields, k, e=256):
++    if tuple(schemes)!=('ModelSlimW8A8Int8MoE',)*2:raise ValueError(f'Unsupported expert schemes: {schemes}')
++    if e!=256 or type(k) is not int or not 0<k<e:raise ValueError('invalid Qwen W8 capacity')
++    if set(fields)!={f.name for f in FIELDS_W8}:raise ValueError('invalid physical fields')
++    for spec in FIELDS_W8:
++        d=fields[spec.name];shape=(e,*spec.tail);stride=tuple(prod(shape[i+1:]) for i in range(len(shape)))
++        if (tuple(d['shape']),tuple(d['stride']),d['dtype'],d['format'],d['storage_bytes'],d['storage_offset'])!=(shape,stride,spec.dtype,spec.acl_format,e*spec.row_bytes,0):raise ValueError(f'{spec.name}: unexpected W8 physical descriptor {d}')
++    return tuple(f.row_bytes for f in FIELDS_W8)
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+index 9ee2bbe2e..5e7572d17 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+@@ -36,7 +36,11 @@ class W8PagedLayer:
+         self.device_pager=os.environ.get('STRATA_W8_DEVICE_PAGER','0')=='1'
+         if not self.device_pager and not args.disable_cuda_graph:raise ValueError('host pager requires eager')
+         self.banks=[]
+-        fields=[getattr(layer,f).detach() for f in FIELDS];self.e=fields[0].shape[0];widths=[p.npu_row_nbytes(f) for f in fields];self.bytes=sum(widths)
++        from .w8_contract import validate_w8
++        fields=[getattr(layer,f).detach() for f in FIELDS];self.e=fields[0].shape[0]
++        if any(getattr(layer,name,None) is not None for name in ('w13_scale_bias','w2_scale_bias')):raise ValueError('W4 scale bias is not a W8 field')
++        desc={name:dict(shape=list(t.shape),stride=list(t.stride()),dtype=str(t.dtype),format=p.get_npu_format(t),storage_bytes=p.npu_storage_nbytes(t),storage_offset=t.storage_offset()) for name,t in zip(FIELDS,fields)}
++        widths=list(validate_w8((type(layer.w13_scheme).__name__,type(layer.w2_scheme).__name__),desc,k));self.bytes=sum(widths)
+         if not (0<k<self.e==256 and widths==[2097152,2048,4096,1048576,4096,8192]):raise ValueError((k,self.e,widths))
+         root=Path('/strata-store'); need=self.e*self.bytes
+         if self.device_pager:admit_layer(need,self.layer)
+diff --git a/test/manual/ascend/test_strata_w8_contract.py b/test/manual/ascend/test_strata_w8_contract.py
+new file mode 100644
+index 000000000..e5240d7c5
+--- /dev/null
++++ b/test/manual/ascend/test_strata_w8_contract.py
+@@ -0,0 +1,24 @@
++import copy,json,sys,unittest
++from pathlib import Path
++from w8_contract import validate_w8
++
++class Contract(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.layers=[json.loads(line) for line in Path(sys.argv_input).read_text().splitlines()];assert {r['layer'] for r in cls.layers}==set(range(40))
++    def descriptor(self,r):return {n:dict(d,storage_offset=0) for n,d in r['fields'].items()}
++    def test_recorded_40_layers(self):
++        for r in self.layers:self.assertEqual(sum(validate_w8((r['scheme'],r['scheme']),self.descriptor(r),128)),3164160)
++    def test_incompatible_descriptors(self):
++        r=self.layers[0];ref=self.descriptor(r);scheme=(r['scheme'],)*2
++        for key,value in [('shape',[256,1024,2048]),('format',2),('dtype','torch.uint8'),('storage_offset',1),('stride',[2097152,1,2048]),('storage_bytes',536870911)]:
++            with self.subTest(key=key):
++                d=copy.deepcopy(ref);d['w13_weight'][key]=value
++                with self.assertRaises(ValueError):validate_w8(scheme,d,128)
++        for extra in ('w2_scale_bias','w13_scale_bias'):
++            with self.assertRaises(ValueError):validate_w8(scheme,dict(ref,**{extra:{}}),128)
++        for bad in (0,-1,256):
++            with self.assertRaises(ValueError):validate_w8(scheme,ref,bad)
++        with self.assertRaises(ValueError):validate_w8((r['scheme'],'ModelSlimW4A8Int8MoE'),ref,128)
++        d=dict(ref);d.pop('w2_weight_offset');self.assertRaises(ValueError,validate_w8,scheme,d,128)
++if __name__=='__main__':sys.argv_input=sys.argv.pop(1);unittest.main()
+-- 
+2.43.0
+

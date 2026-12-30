@@ -1,0 +1,9 @@
+{
+  "arm": "E2",
+  "reference": "E1-o6ij9ss3",
+  "environment": {
+    "POOL_GIB": "2",
+    "LOCAL_MIB": "64",
+    "CHECK_ONLY": "1"
+  }
+}

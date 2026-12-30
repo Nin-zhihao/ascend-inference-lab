@@ -1,0 +1,59 @@
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/cpu_executor.py b/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/cpu_executor.py
+index c0d28f90b..3536e3cc2 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/cpu_executor.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/cpu_executor.py
+@@ -18,6 +18,11 @@ class CpuInt8Executor:
+         from .w8_router_input import router_input_quant
+         self.input_quant = router_input_quant if os.environ.get('STRATA_K_ROUTER_INPUT') == '1' else quant
+         self.weight_first = os.environ.get('STRATA_K_WEIGHT_FIRST') == '1'
++        self.native_swiglu=None
++        if os.environ.get('STRATA_K_NATIVE_SWIGLU')=='1':
++            from .w8_swiglu_910b import NativeSwiGLU
++            if not self.weight_first or os.environ.get('STRATA_K_ROUTER_INPUT')!='1':raise ValueError('calibrated W8 activation requires corrected router and projections')
++            self.native_swiglu=NativeSwiGLU()
+         self.store=ExpertStore(path);self.packs=OrderedDict();self.bytes=0;self.peak=0;self.budget=budget
+         self.lib=C.CDLL(str(Path(__file__).with_name('w8_kernel.so'))); self.lib.w8_isa_mask.restype=C.c_int
+         if self.lib.w8_isa_mask()&4==0:raise RuntimeError('This K candidate requires AVX-VNNI')
+@@ -51,7 +56,11 @@ class CpuInt8Executor:
+     def run(self,layer,x,ids,cold):
+         q,sc=self.input_quant(x); routes=torch.zeros((*ids.shape,x.shape[-1]),dtype=torch.float32); jobs=[]
+         def task(loc,pack):
+-            row,rank=loc;g,u=self.project(q[row],sc[row],pack[0]).float().chunk(2,-1);aq,asc=quant(torch.nn.functional.silu(g)*u);return row,rank,self.project(aq,asc,pack[1])
++            row,rank=loc; gu=self.project(q[row],sc[row],pack[0])
++            if self.native_swiglu is not None:aq,asc=self.native_swiglu(gu)
++            else:
++                g,u=gu.float().chunk(2,-1);aq,asc=quant(torch.nn.functional.silu(g)*u)
++            return row,rank,self.project(aq,asc,pack[1])
+         # At most workers live packs outside cache; drain before admitting more.
+         for start in range(0,len(cold),self.workers):
+             jobs=[self.pool.submit(task,torch.where(ids==e),self.get(layer,e)) for e in cold[start:start+self.workers]]
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_swiglu_910b.py b/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_swiglu_910b.py
+new file mode 100644
+index 000000000..6f6fbaffb
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_swiglu_910b.py
+@@ -0,0 +1,24 @@
++"""CPU arithmetic calibrated for 910B4-1/CANN9 W8 fused SwiGLU. Reject unknown gate codes."""
++import hashlib,io
++from pathlib import Path
++import numpy as np
++import torch
++
++TABLE_SHA='709aa989615c098fada59782acdc950c1a79a226d4fe51c229f5a97ebf3a7fec'
++class NativeSwiGLU:
++    def __init__(self):
++        raw=Path(__file__).with_name('w8_swiglu_910b.npz').read_bytes()
++        if hashlib.sha256(raw).hexdigest()!=TABLE_SHA:raise RuntimeError('W8 SiLU table identity mismatch')
++        with np.load(io.BytesIO(raw),allow_pickle=False) as t:
++            vals=t['lut'];known=t['known'];rule=str(t['scale_rule'])
++        if vals.shape!=(65536,) or vals.dtype!=np.float32 or known.shape!=(65536,) or known.dtype!=np.bool_ or rule!='divide' or int(known.sum())!=11844 or not np.isfinite(vals[known]).all():raise ValueError('unsupported W8 activation table')
++        self.val=torch.from_numpy(vals);self.known=torch.from_numpy(known)
++
++    def __call__(self,gu):
++        if gu.dtype!=torch.bfloat16 or gu.ndim!=2 or gu.shape[-1]!=1024 or gu.device.type!='cpu':raise ValueError('expected CPU BF16 gate/up rows of width 1024')
++        gate,up=gu.chunk(2,-1);ids=gate.contiguous().view(torch.int16).int()&65535
++        if not bool(self.known[ids].all()):
++            bad=ids[~self.known[ids]];raise ValueError('uncalibrated W8 SiLU input: count=%s first_bf16_code=%s'%(bad.numel(),int(bad[0])))
++        z=self.val[ids]*up.float();s=z.abs().amax(1)/127.
++        if not bool(torch.isfinite(s).all()) or bool((s==0).any()):raise ValueError('uncalibrated nonfinite or zero W8 SwiGLU row scale')
++        return (z*(1./s)[:,None]).round().clamp(-128,127).to(torch.int8),s

@@ -1,0 +1,157 @@
+From bdb9da387d04429c6a01cfe712f872d595deb568 Mon Sep 17 00:00:00 2001
+From: Strata Experiment <strata@localhost>
+Date: Thu, 10 Dec 2026 09:44:54 +0800
+Subject: [PATCH] Add ModelSlim read-only expert store and exact grouped VNNI
+ kernel
+
+---
+ .../npu/moe/strata_cpu/w8_kernel.cc           | 89 +++++++++++++++++++
+ .../npu/moe/strata_cpu/w8_store.py            | 40 +++++++++
+ 2 files changed, 129 insertions(+)
+ create mode 100644 python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_kernel.cc
+ create mode 100644 python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_store.py
+
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_kernel.cc b/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_kernel.cc
+new file mode 100644
+index 000000000..d64610277
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_kernel.cc
+@@ -0,0 +1,89 @@
++// Exact signed dot products for ModelSlim W8. Inputs must fit an int32 sum.
++#include <cstddef>
++#include <cstdint>
++#include <immintrin.h>
++
++static int32_t scalar(const int8_t* x, const int8_t* w, size_t n) {
++    int32_t total = 0;
++    for (size_t i = 0; i < n; ++i) total += int32_t{x[i]} * w[i];
++    return total;
++}
++
++__attribute__((target("avx2")))
++static int32_t sum_lanes(__m256i v) {
++    int32_t lanes[8];
++    _mm256_storeu_si256(reinterpret_cast<__m256i*>(lanes), v);
++    int32_t total = 0;
++    for (int32_t lane : lanes) total += lane;
++    return total;
++}
++
++__attribute__((target("avx2")))
++static int32_t avx2(const int8_t* x, const int8_t* w, size_t n) {
++    __m256i total = _mm256_setzero_si256();
++    size_t i = 0;
++    for (; n - i >= 16; i += 16) {
++        auto a = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x+i)));
++        auto b = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w+i)));
++        total = _mm256_add_epi32(total, _mm256_madd_epi16(a, b));
++    }
++    return sum_lanes(total) + scalar(x+i, w+i, n-i);
++}
++
++__attribute__((target("avx2,avxvnni")))
++static int32_t vnni(const int8_t* x, const int8_t* w, size_t n, int32_t weight_sum) {
++    __m256i total = _mm256_setzero_si256();
++    const auto sign = _mm256_set1_epi8(-128);
++    size_t i = 0;
++    for (; n-i >= 32; i += 32) {
++        auto a = _mm256_xor_si256(sign, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x+i)));
++        auto b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w+i));
++        total = _mm256_dpbusd_avx_epi32(total, a, b);
++    }
++    // The biased unsigned product includes +128*w only for vector lanes.
++    for (size_t tail = i; tail < n; ++tail) weight_sum -= w[tail];
++    return sum_lanes(total) - 128 * weight_sum + scalar(x+i, w+i, n-i);
++}
++
++extern "C" int w8_isa_mask() {
++    return 1 | (__builtin_cpu_supports("avx2") ? 2 : 0) |
++           (__builtin_cpu_supports("avxvnni") ? 4 : 0);
++}
++
++extern "C" int w8_matvec(const int8_t* x, const int8_t* w, const int32_t* sums,
++                       int32_t* output, size_t width, size_t rows, int mode) {
++    if (width == 0 || width > 32768 || mode < 0 || mode > 2 ||
++        !(w8_isa_mask() & (1 << mode)) || (mode == 2 && sums == nullptr)) return -1;
++    for (size_t row = 0; row < rows; ++row) {
++        const auto* weights = w + row * width;
++        if (mode == 2) output[row] = vnni(x, weights, width, sums[row]);
++        else if (mode == 1) output[row] = avx2(x, weights, width);
++        else output[row] = scalar(x, weights, width);
++    }
++    return 0;
++}
++// Prepacked 32-byte blocks. Reuse each weight block across up to four input rows.
++__attribute__((target("avx2,avxvnni")))
++static void grouped4(const int8_t* x,const int8_t* w,const int32_t* sums,int32_t* out,
++                     size_t width,size_t rows,size_t tokens) {
++    const auto sign=_mm256_set1_epi8(-128);
++    for(size_t t=0;t<tokens;t+=4){
++        size_t active=tokens-t<4?tokens-t:4;
++        for(size_t row=0;row<rows;row++){
++            __m256i acc[4]={};
++            for(size_t k=0;k<width;k+=32){
++                auto b=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w+row*width+k));
++                for(size_t j=0;j<active;j++){
++                    auto a=_mm256_xor_si256(sign,_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x+(t+j)*width+k)));
++                    acc[j]=_mm256_dpbusd_avx_epi32(acc[j],a,b);
++                }
++            }
++            for(size_t j=0;j<active;j++) out[(t+j)*rows+row]=sum_lanes(acc[j])-128*sums[row];
++        }
++    }
++}
++extern "C" int w8_grouped(const int8_t* x,const int8_t* w,const int32_t* sums,int32_t* out,
++                          size_t width,size_t rows,size_t tokens){
++    if(!x||!w||!sums||!out||!width||width%32||width>32768||!(w8_isa_mask()&4))return -1;
++    grouped4(x,w,sums,out,width,rows,tokens);return 0;
++}
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_store.py b/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_store.py
+new file mode 100644
+index 000000000..409791f9c
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_store.py
+@@ -0,0 +1,40 @@
++"""Read-only, bounded host view over original ModelSlim weights (no full weight copy)."""
++from pathlib import Path
++import json, mmap, struct
++
++import numpy as np
++
++class ExpertStore:
++    def __init__(self, path):
++        self.root=Path(path).resolve(strict=True)
++        self.index=json.loads((self.root/'quant_model_weights.safetensors.index.json').read_text())['weight_map']
++        self.views={}
++        self.config=json.loads((self.root/'config.json').read_text())['text_config']
++
++    def tensor(self,key,expected,dtype):
++        path=(self.root/self.index[key]).resolve(strict=True)
++        if path.parent!=self.root: raise ValueError('shard outside checkpoint')
++        if path not in self.views:
++            with path.open('rb') as f:
++                view=mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ)
++                length,=struct.unpack_from('<Q',view)
++                if length>100_000_000 or 8+length>len(view): raise ValueError('invalid header')
++                self.views[path]=(view,json.loads(view[8:8+length]),length+8)
++        view,h,base=self.views[path]; m=h[key]; start,end=m['data_offsets']; dt=np.dtype(dtype)
++        if m['shape']!=list(expected) or m['dtype']!=({'int8':'I8','float32':'F32'}[dt.name]) or not 0<=start<=end<=len(view)-base or end-start!=int(np.prod(expected))*dt.itemsize: raise ValueError(key)
++        return np.frombuffer(view,dtype=dt,count=int(np.prod(expected)),offset=base+start).reshape(expected)
++
++    def expert(self,layer,e):
++        pre=f'model.language_model.layers.{layer}.mlp.experts.{e}.'; ans={}
++        h=int(self.config['hidden_size']); m=int(self.config['moe_intermediate_size'])
++        for proj in ['gate_proj','up_proj','down_proj']:
++            n,k=(h,m) if proj=='down_proj' else (m,h); key=pre+proj+'.'
++            w=self.tensor(key+'weight',(n,k),'i1');sc=self.tensor(key+'weight_scale',(n,1),'<f4').ravel()
++            if self.tensor(key+'weight_offset',(n,1),'<f4').any():raise ValueError('unsupported nonzero offset: '+key)
++            ans[proj]=(w,sc)
++        return ans
++
++    def close(self):
++        # Only after callers release arrays; BufferError must not be suppressed.
++        for view,_,_ in self.views.values(): view.close()
++        self.views.clear()
+-- 
+2.43.0
+

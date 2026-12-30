@@ -1,0 +1,13 @@
+[project]
+name = "kv-accuracy"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "tokenizers",
+    "numpy",
+    "tqdm",
+    "nltk",
+    "wonderwords==2.2.0",
+    "pyyaml",
+    "transformers>=5.27.1",
+]

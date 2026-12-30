@@ -1,0 +1,41 @@
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+index 7623cb8cf..4ab912776 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+@@ -40,6 +40,9 @@ class W8PagedLayer:
+         self.device_pager=os.environ.get('STRATA_W8_DEVICE_PAGER','0')=='1'
+         self.bulk_prefill = os.environ.get('STRATA_W8_REGISTERED_WAVE','0') == '1'
+         self.gather_prefill = os.environ.get('STRATA_W8_GATHER_WAVE','0') == '1'
++        self.gather_small_prefill = os.environ.get('STRATA_W8_GATHER_SMALL_PREFILL','0') == '1'
++        if self.gather_small_prefill and not self.gather_prefill:
++            raise ValueError('small prefill gather requires the registered gather backend')
+         if self.gather_prefill and (self.bulk_prefill or not self.device_pager):
+             raise ValueError('mapped gather prefill requires mapped banks and no registered-copy override')
+         if self.bulk_prefill and not self.device_pager:
+@@ -108,8 +111,24 @@ class W8PagedLayer:
+             if j==5 and admitted is not None:admitted[v]=e
+             misses+=int(j==0)
+         if len(distinct)<=self.k:
+-            lease=self.ctl.acquire(distinct,copy,torch.npu.synchronize);self.ctl.validate(lease)
+-            remap=torch.tensor([lease[e][0] for e in flat],dtype=torch.int32,device=x.device).view_as(ids)
++            if self.gather_small_prefill:
++                # Host fallback above has invalidated both tables. Dense slots follow
++                # first appearance, exactly the initial empty fallback placement.
++                count = len(distinct)
++                owner = {expert: slot for slot, expert in enumerate(distinct)}
++                self.src[:count].copy_(torch.tensor(distinct, dtype=torch.int32))
++                self.dst[:count].copy_(torch.arange(count, dtype=torch.int32))
++                self.cnt.fill_(count)
++                compact_page_in(self.hosts, self.slots, self.widths, self.src, self.dst,
++                                self.cnt, layout=self.layout)
++                misses = count
++                if admitted is not None:
++                    admitted[:count] = distinct
++                mapped = [owner[e] for e in flat]
++            else:
++                lease=self.ctl.acquire(distinct,copy,torch.npu.synchronize);self.ctl.validate(lease)
++                mapped = [lease[e][0] for e in flat]
++            remap=torch.tensor(mapped,dtype=torch.int32,device=x.device).view_as(ids)
+             ys=native(x,remap,weights,self.fields)
+         else:
+             # Keep original global permutation; split GMM on expert boundaries only.

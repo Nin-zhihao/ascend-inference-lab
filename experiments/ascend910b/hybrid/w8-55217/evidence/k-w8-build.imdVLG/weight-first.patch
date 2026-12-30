@@ -1,0 +1,24 @@
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/cpu_executor.py b/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/cpu_executor.py
+index 78a91774f..c0d28f90b 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/cpu_executor.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/cpu_executor.py
+@@ -17,6 +17,7 @@ class CpuInt8Executor:
+     def __init__(self, path, budget=64<<20, workers=4):
+         from .w8_router_input import router_input_quant
+         self.input_quant = router_input_quant if os.environ.get('STRATA_K_ROUTER_INPUT') == '1' else quant
++        self.weight_first = os.environ.get('STRATA_K_WEIGHT_FIRST') == '1'
+         self.store=ExpertStore(path);self.packs=OrderedDict();self.bytes=0;self.peak=0;self.budget=budget
+         self.lib=C.CDLL(str(Path(__file__).with_name('w8_kernel.so'))); self.lib.w8_isa_mask.restype=C.c_int
+         if self.lib.w8_isa_mask()&4==0:raise RuntimeError('This K candidate requires AVX-VNNI')
+@@ -43,7 +44,10 @@ class CpuInt8Executor:
+     def project(self,q,scale,pair):
+         w,sums,ws=pair;inp=q.contiguous().numpy();o=np.empty((len(inp),len(w)),dtype=np.int32)
+         if self.fn(inp.ctypes.data,w.ctypes.data,sums.ctypes.data,o.ctypes.data,w.shape[1],len(w),len(inp)):raise RuntimeError('VNNI dispatch rejected projection')
+-        return (torch.from_numpy(o).float()*scale[:,None]*ws).bfloat16()
++        acc=torch.from_numpy(o).float()
++        if self.weight_first:
++            return (acc*ws*scale[:,None]).bfloat16()
++        return (acc*scale[:,None]*ws).bfloat16()
+     def run(self,layer,x,ids,cold):
+         q,sc=self.input_quant(x); routes=torch.zeros((*ids.shape,x.shape[-1]),dtype=torch.float32); jobs=[]
+         def task(loc,pack):

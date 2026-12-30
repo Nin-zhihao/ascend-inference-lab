@@ -1,0 +1,132 @@
+From 21317b115579f272f439bea400a7257899b0d80e Mon Sep 17 00:00:00 2001
+From: Strata Experiment <strata@localhost>
+Date: Thu, 10 Dec 2026 10:56:11 +0800
+Subject: [PATCH] Connect device LRU and bounded gather to graph-compatible W8
+ service
+
+---
+ .../npu/moe/mapped_bank_w8.py                 | 35 +++++++++++++++
+ .../npu/moe/w8_paged_layer.py                 | 44 +++++++++++++++----
+ 2 files changed, 71 insertions(+), 8 deletions(-)
+ create mode 100644 python/sglang/srt/hardware_backend/npu/moe/mapped_bank_w8.py
+
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/mapped_bank_w8.py b/python/sglang/srt/hardware_backend/npu/moe/mapped_bank_w8.py
+new file mode 100644
+index 000000000..9d5a81eff
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/moe/mapped_bank_w8.py
+@@ -0,0 +1,35 @@
++"""One host expert store. Register anonymous page-aligned backing only after filling it."""
++import ctypes as C
++import mmap
++from pathlib import Path
++import torch
++
++class MappedBank:
++    def __init__(self,rows,width):
++        n=rows*width;assert n>0 and n%mmap.PAGESIZE==0
++        self.size=n; self.view=mmap.mmap(-1,n); self.tensor=torch.frombuffer(self.view,dtype=torch.uint8).reshape(rows,width);self.ptr=self.tensor.data_ptr();self.registered=False;self.dva=0
++    def register(self):
++        acl=C.CDLL('libascendcl.so');ptr=C.c_void_p
++        acl.aclrtHostRegisterV2.argtypes=[ptr,C.c_uint64,C.c_uint32];acl.aclrtHostGetDevicePointer.argtypes=[ptr,C.POINTER(ptr),C.c_uint32];acl.aclrtHostUnregister.argtypes=[ptr];self.acl=acl
++        rc=acl.aclrtHostRegisterV2(self.ptr,self.size,2)
++        if rc:raise RuntimeError(f'HostRegisterV2 bytes={self.size} rc={rc}')
++        self.registered=True;address=ptr();rc=acl.aclrtHostGetDevicePointer(self.ptr,C.byref(address),0)
++        if rc or not address.value:self.close();raise RuntimeError(f'HostGetDevicePointer rc={rc}')
++        self.dva=address.value
++    def close(self):
++        if self.registered:
++            torch.npu.synchronize();rc=self.acl.aclrtHostUnregister(self.ptr)
++            if rc:raise RuntimeError(f'HostUnregister rc={rc}')
++            self.registered=False;self.dva=0
++        self.tensor=None;self.view.close()
++
++
++def admit_layer(needed,layer):
++    # memory.current includes reclaimable files. Do not rely on their immediate
++    # eviction: cap non-reclaimable use + new bank + 3 GiB runtime headroom.
++    cg=Path('/sys/fs/cgroup');cap=(cg/'memory.max').read_text().strip()
++    if cap=='max' or int(cap)>48*2**30:raise RuntimeError('missing 48 GiB cgroup limit')
++    st={k:int(v) for k,v in (i.split() for i in (cg/'memory.stat').read_text().splitlines())}
++    used=int((cg/'memory.current').read_text());reclaim=max(0,st['inactive_file']-st['file_dirty']-st['file_writeback']); headroom=int(cap)-max(0,used-reclaim)
++    if headroom<needed+3*2**30:raise MemoryError(f'layer {layer}: headroom {headroom}, requested {needed}')
++    return headroom
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+index 397344b41..9ee2bbe2e 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_paged_layer.py
+@@ -24,30 +24,58 @@ def staging():
+     if _STAGING is None: _STAGING=torch.empty(8<<20,dtype=torch.uint8,pin_memory=True)
+     return _STAGING
+ 
++from .mapped_bank_w8 import MappedBank, admit_layer
++from sglang.kernels.ops.moe.fast_decide import fast_decide
++from sglang.kernels.ops.moe.compact_page_in import compact_page_in
++
+ class W8PagedLayer:
+     def __init__(self,layer,k):
+-        args=get_server_args();assert args.tp_size==1 and args.ep_size==1 and not args.speculative_algorithm and args.disable_cuda_graph
++        args=get_server_args();assert args.tp_size==1 and args.ep_size==1 and not args.speculative_algorithm 
+         assert type(layer.w13_scheme).__name__==type(layer.w2_scheme).__name__=='ModelSlimW8A8Int8MoE'
+         self.k=k;self.layer=layer.layer_id; self.ctl=EagerSlots(k); self.fields=[];self.host=[]; self.files=[];self.views=[]; self.calls=0
++        self.device_pager=os.environ.get('STRATA_W8_DEVICE_PAGER','0')=='1'
++        if not self.device_pager and not args.disable_cuda_graph:raise ValueError('host pager requires eager')
++        self.banks=[]
+         fields=[getattr(layer,f).detach() for f in FIELDS];self.e=fields[0].shape[0];widths=[p.npu_row_nbytes(f) for f in fields];self.bytes=sum(widths)
+         if not (0<k<self.e==256 and widths==[2097152,2048,4096,1048576,4096,8192]):raise ValueError((k,self.e,widths))
+         root=Path('/strata-store'); need=self.e*self.bytes
+-        if shutil.disk_usage(root).free<need+2**30:raise MemoryError('host-store volume reserve')
++        if self.device_pager:admit_layer(need,self.layer)
++        if not self.device_pager and shutil.disk_usage(root).free<need+2**30:raise MemoryError('host-store volume reserve')
+         for name,f,width in zip(FIELDS,fields,widths):
+-            fh=(root/f'{self.layer}-{name}.nzrow').open('x+b');fh.truncate(width*self.e);view=mmap.mmap(fh.fileno(),0);host=torch.frombuffer(view,dtype=torch.uint8).reshape(self.e,width)
+-            self.files.append(fh);self.views.append(view);self.host.append(host)
++            if self.device_pager:
++                bank=MappedBank(self.e,width);self.banks.append(bank);host=bank.tensor
++            else:
++                fh=(root/f'{self.layer}-{name}.nzrow').open('x+b');fh.truncate(width*self.e);view=mmap.mmap(fh.fileno(),0);host=torch.frombuffer(view,dtype=torch.uint8).reshape(self.e,width)
++                self.files.append(fh);self.views.append(view)
++            self.host.append(host)
+             torch.npu.current_stream().synchronize(); buf=staging(); total=host.numel(); base=f.untyped_storage().data_ptr()
+             for pos in range(0,total,len(buf)):
+                 count=min(total-pos,len(buf)); rc=acl.rt.memcpy(buf.data_ptr(),len(buf),base+pos,count,2)
+                 if rc: raise RuntimeError(f"physical D2H chunk {pos} failed: {rc}")
+                 host.view(-1)[pos:pos+count].copy_(buf[:count])
+-            view.flush();view.madvise(mmap.MADV_DONTNEED);os.posix_fadvise(fh.fileno(),0,0,os.POSIX_FADV_DONTNEED)
++            if self.device_pager:bank.register()
++            else:view.flush();view.madvise(mmap.MADV_DONTNEED);os.posix_fadvise(fh.fileno(),0,0,os.POSIX_FADV_DONTNEED)
+             fmt=p.get_npu_format(f);slot=p.npu_alloc_opaque_slot_table((k,*f.shape[1:]),f.dtype,f.device,fmt) if fmt==29 else torch.empty_like(f[:k]); assert p.npu_row_nbytes(slot)==width
+             setattr(layer,name,torch.nn.Parameter(slot,requires_grad=False));self.fields.append(slot)
+-        print(f'STRATA_STORE layer={self.layer} slots={k} bytes={need} backend=acl_sync_mmap',flush=True)
++        if self.device_pager:
++            dev=self.fields[0].device
++            vec=lambda vals,dt=torch.int32:torch.tensor(vals,device=dev,dtype=dt)
++            self.src=vec([0]*k);self.dst=torch.empty_like(self.src);self.cnt=vec([0]);self.se=vec([-1]*k);self.es=vec([-1]*self.e);self.ages=vec([0]*k);self.step=vec([0])
++            self.hosts=vec([b.dva for b in self.banks],torch.int64);self.slots=vec([w.untyped_storage().data_ptr() for w in self.fields],torch.int64);self.widths=vec(widths,torch.int64);self.layout=[(w//4,4) for w in widths]
++        print(f'STRATA_STORE layer={self.layer} slots={k} bytes={need} backend={"acl_mapped_device" if self.device_pager else "acl_sync_mmap"}',flush=True)
+ 
+     def __call__(self,x,topk):
+-        ids=topk.topk_ids.int();weights=topk.topk_weights; flat=ids.detach().cpu().flatten().tolist();distinct=list(dict.fromkeys(flat));assert min(distinct)>=0 and max(distinct)<self.e
++        ids=topk.topk_ids.int();weights=topk.topk_weights
++        if self.device_pager and 0<ids.numel()<=self.k:
++            T=ids.numel();rid=torch.empty_like(ids);rw=torch.empty_like(weights)
++            fast_decide[(1,)](ids,weights,self.step,self.se,self.es,self.ages,self.src,self.dst,self.cnt,rid,rw,T=T,E=self.e,K=self.k,BLOCK_T=1<<(T-1).bit_length(),BLOCK_K=1<<(self.k-1).bit_length())
++            compact_page_in(self.hosts,self.slots,self.widths,self.src,self.dst,self.cnt,layout=self.layout)
++            return native(x,rid,rw,self.fields)
++        if self.device_pager:
++            # Host-driven prefill overwrites slots. Invalidate BOTH ownership views
++            # before using this path; the next captured decode must see no stale IDs.
++            self.se.fill_(-1);self.es.fill_(-1);self.ages.zero_();self.step.zero_();self.ctl=EagerSlots(self.k)
++        flat=ids.detach().cpu().flatten().tolist();distinct=list(dict.fromkeys(flat));assert min(distinct)>=0 and max(distinct)<self.e
+         misses=0;ys=None
+         def copy(j,e,v):
+             nonlocal misses
+@@ -80,4 +108,4 @@ class W8PagedLayer:
+             ys=ops.npu_moe_finalize_routing(torch.cat(results),skip1=None,skip2=None,bias=None,scales=weights.to(x.dtype),expanded_src_to_dst_row=idx,export_for_source_row=ids,drop_pad_mode=2)
+         self.calls+=1
+         if self.layer==0 and (self.calls<=10 or self.calls%64==0):print(f'STRATA_FORWARD layer=0 call={self.calls} rows={len(x)} misses={misses} bytes={misses*self.bytes} backend=acl_sync_mmap',flush=True)
+-        return ys.to(x.dtype)
++        return ys.to(x.dtype)
+-- 
+2.43.0
+

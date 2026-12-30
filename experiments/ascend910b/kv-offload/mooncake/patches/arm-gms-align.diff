@@ -1,0 +1,22 @@
+--- a/vllm_ascend/patch/platform/patch_mamba_block_aligned_split.py
++++ b/vllm_ascend/patch/platform/patch_mamba_block_aligned_split.py
+@@ -105,6 +105,19 @@
+     # no reusable Mamba state is ever materialized, so neither HBM nor the KV
+     # pool can cache the prefix.
+     has_computed_prefix = request.num_computed_tokens + num_new_local_computed_tokens + num_external_computed_tokens > 0
++    # Keep the consumer verifier window intact. For ordinary long prefills
++    # use standalone chunk boundaries without changing KV lookup or transfer.
++    start = request.num_computed_tokens + num_new_local_computed_tokens + num_external_computed_tokens
++    if (
++        kv_transfer_config is not None
++        and kv_transfer_config.kv_role == "kv_both"
++        and kv_transfer_config.kv_connector == "AscendStoreConnector"
++        and self.vllm_config.model_config.hf_config.model_type == "qwen3_5_moe"
++        and self.use_eagle
++        and request.num_prompt_tokens - start > 1
++        and start + num_new_tokens <= request.num_prompt_tokens
++    ):
++        kv_transfer_config = None
+     if kv_transfer_config is not None and kv_transfer_config.is_kv_consumer and has_computed_prefix:
+         return num_new_tokens
+ 

@@ -1,0 +1,25 @@
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_cpu_layer.py b/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_cpu_layer.py
+index 3015bcb19..fed08bbec 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_cpu_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/w8_cpu_layer.py
+@@ -44,6 +44,8 @@ class W8CpuLayer:
+         self.layer=layer.layer_id
+         if _SHARED is None:
+             _SHARED=(CpuInt8Executor(a.model_path),json.loads(Path('/strata-policy.json').read_text())['rankings'],ThreadPoolExecutor(1))
++        self.route_chunk=int(os.environ.get('STRATA_K_ROUTE_CHUNK','32'))
++        if self.route_chunk not in (32,64,128,256): raise ValueError('unsupported STRATA_K_ROUTE_CHUNK')
+         self.cpu,rankings,self.dispatch=_SHARED;ordered=rankings[str(self.layer)]; assert sorted(ordered)==list(range(256)) and 0<k<256
+         hot=ordered[:k];self.hot=set(hot); dev=layer.w13_weight.device; selection=torch.tensor(hot,dtype=torch.int64,device=dev); self.table=torch.tensor([hot.index(e) if e in self.hot else -1 for e in range(256)],dtype=torch.int32,device=dev); self.fields=[];self.calls=0
+         for name in FIELDS:
+@@ -54,8 +56,9 @@ class W8CpuLayer:
+     def __call__(self,x,topk):
+         ids=topk.topk_ids.int();weights=topk.topk_weights;parts=[];nr=0;h2d=0
+         # Bound host activation / return buffers; never duplicate all cold weights.
+-        for start in range(0,len(x),32):
+-            xx=x[start:start+32];ii=ids[start:start+32];ww=weights[start:start+32];cpu_ids=ii.cpu();unique=cpu_ids.unique().tolist()
++        chunk=self.route_chunk
++        for start in range(0,len(x),chunk):
++            xx=x[start:start+chunk];ii=ids[start:start+chunk];ww=weights[start:start+chunk];cpu_ids=ii.cpu();unique=cpu_ids.unique().tolist()
+             if any(e<0 or e>=256 for e in unique):raise ValueError('unsupported masked routes')
+             cold=sorted(set(unique)-self.hot); mapped=self.table[ii.long()];future=None
+             if cold:future=self.dispatch.submit(self.cpu.run,self.layer,xx.cpu(),cpu_ids,cold);nr+=sum(int((cpu_ids==e).sum()) for e in cold)

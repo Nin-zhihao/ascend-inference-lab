@@ -1,0 +1,58 @@
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py b/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py
+index e84fb4b91..33df3b389 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py
+@@ -41,6 +41,9 @@ class W8HybridLayer(W8PagedLayer):
+                 selector=FrozenSelector(table)
+             _SHARED=(executor,ThreadPoolExecutor(1),selector,calibration)
+         self.cpu,self.dispatch,self.selector,self.calibration=_SHARED;self.previous='P';self.steps=0
++        self.joint = os.environ.get('STRATA_H_NATIVE_JOINT','0') == '1'
++        if self.joint and (self.return_mode != 'H1' or self.policy != 'H'):
++            raise ValueError('native joint currently qualified for fixed H1 only')
+         self.initialized_hot=False
+         # All arms start with the same explicitly frozen placement, including short first requests.
+         policy_path=Path('/strata-policy.json');raw=policy_path.read_bytes();sha=hashlib.sha256(raw).hexdigest()
+@@ -77,6 +80,16 @@ class W8HybridLayer(W8PagedLayer):
+                 pos=torch.where(selected.flatten())[0]; return pos.int(),routes.flatten(0,1)[pos]
+             if mode=='H3':return (routes*cpu_w[:,:,None]).sum(1)
+             return routes
++        if self.joint:
++            from .w8_joint_routes import native_hot_rows, finish_joint
++            future = self.dispatch.submit(cold_job)
++            hot_rows = native_hot_rows(x,slot,self.fields)
++            cold = future.result().to(x.device)  # preserve H1 FP32 route transport
++            y = finish_joint(hot_rows,(slot<0,cold),ids,weights,x)
++            self.steps += 1
++            if self.layer==0 and (self.steps<=10 or self.steps%64==0):
++                print(f'STRATA_H_FORWARD mode=H1 combine=native_joint rows={len(x)} cold_routes={plan.cold_count} return_bytes={cold.numel()*cold.element_size()}',flush=True)
++            return y
+         if mode!='H0':future=self.dispatch.submit(cold_job)
+         hot=native(x,slot.clamp_min(0),weights.masked_fill(slot<0,0),self.fields)
+         if mode=='H0':torch.npu.synchronize();cold=cold_job()
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_joint_routes.py b/python/sglang/srt/hardware_backend/npu/moe/w8_joint_routes.py
+new file mode 100644
+index 000000000..048e6dfc1
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_joint_routes.py
+@@ -0,0 +1,21 @@
++"""Native hot projection and single ordered route combination."""
++import torch
++from .w8_paged_layer import native
++
++def native_hot_rows(x,mapped,fields):
++    # Return unweighted route rows. Only selected hot entries enter the NPU GMM.
++    flat=mapped.flatten(); pos=torch.where(flat>=0)[0]; n=flat.numel()
++    routes=torch.zeros((n,x.shape[1]),device=x.device,dtype=x.dtype)
++    if pos.numel():
++        rows=x.index_select(0,pos//mapped.shape[1]); local=flat[pos,None]
++        hot=native(rows,local,torch.ones_like(local,dtype=x.dtype),fields)
++        routes.index_copy_(0,pos,hot)
++    return routes
++
++def finish_joint(routes,ret,ids,weights,x):
++    # ret has exact BF16 route outputs in FP32 storage and zeros at hot positions.
++    # Select explicitly to preserve signed zero and avoid another arithmetic step.
++    mask,buf=ret
++    routes=torch.where(mask.flatten()[:,None],buf.to(device=x.device,dtype=x.dtype).view_as(routes),routes)
++    identity=torch.arange(ids.numel(),dtype=torch.int32,device=x.device)
++    return torch.ops.npu.npu_moe_finalize_routing(routes.contiguous(),skip1=None,skip2=None,bias=None,scales=weights.to(x.dtype),expanded_src_to_dst_row=identity,export_for_source_row=ids,drop_pad_mode=2)

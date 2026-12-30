@@ -1,0 +1,52 @@
+From 47e8875498a84498c3e3143a0b952ee4eb7010bf Mon Sep 17 00:00:00 2001
+From: Strata experiment <strata@localhost>
+Date: Thu, 10 Dec 2026 13:53:23 +0800
+Subject: [PATCH] Keep four native W8 layers to bound registered host storage
+ at equal expert capacity
+
+---
+ .../hardware_backend/npu/moe/w8_slot_schedule.py |  2 +-
+ .../layers/quantization/modelslim/modelslim.py   | 16 ++++++++++++++++
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_slot_schedule.py b/python/sglang/srt/hardware_backend/npu/moe/w8_slot_schedule.py
+index 676cc9cc4..6be473805 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/w8_slot_schedule.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_slot_schedule.py
+@@ -7,5 +7,5 @@ def read_schedule(path,digest,base_k):
+     raw=Path(path).read_bytes()
+     if len(raw)>16384 or hashlib.sha256(raw).hexdigest()!=digest:raise ValueError('capacity schedule digest mismatch')
+     cfg=json.loads(raw);v=cfg['slots']
+-    if (cfg['version']!=1 or cfg['objective']!='page_miss_rows' or cfg['fit_split']!='tune' or cfg['checkpoint_index_sha']!=CHECKPOINT or base_k!=160 or len(v)!=40 or sum(v)!=40*base_k or any(type(k) is not int or k not in (128,144,160,176,192) for k in v)):raise ValueError('invalid fixed W8 capacity plan')
++    if (cfg['version'] not in (1,2) or cfg['objective']!='page_miss_rows' or cfg['fit_split']!='tune' or cfg['checkpoint_index_sha']!=CHECKPOINT or base_k!=160 or len(v)!=40 or sum(v)!=40*base_k or v.count(256)!=(4 if cfg['version']==2 else 0) or any(type(k) is not int or k not in (128,144,160,176,192,256) for k in v)):raise ValueError('invalid fixed W8 capacity plan')
+     return v
+diff --git a/python/sglang/srt/layers/quantization/modelslim/modelslim.py b/python/sglang/srt/layers/quantization/modelslim/modelslim.py
+index 4d2686800..38b8ba14a 100644
+--- a/python/sglang/srt/layers/quantization/modelslim/modelslim.py
++++ b/python/sglang/srt/layers/quantization/modelslim/modelslim.py
+@@ -541,6 +541,22 @@ class ModelSlimFusedMoEMethod(FusedMoEMethodBase):
+         layer.w2_scheme.process_weights_after_loading(layer)
+         slots = os.environ.get("STRATA_W8_PAGED_SLOTS")
+         if slots:
++            plan = os.environ.get("STRATA_W8_SLOT_PLAN")
++            if plan:
++                from sglang.srt.hardware_backend.npu.moe.w8_slot_schedule import read_schedule
++                caps = read_schedule(plan, os.environ.get("STRATA_W8_SLOT_PLAN_SHA256"), int(slots))
++                if caps[layer.layer_id] == 256:
++                    from sglang.srt.hardware_backend.npu.moe.w8_contract import validate_w8, FIELDS_W8
++                    from sglang.kernels.ops.moe import paged_experts_npu as p
++                    desc = {}
++                    for field in FIELDS_W8:
++                        t = getattr(layer, field.name)
++                        desc[field.name] = dict(shape=list(t.shape), stride=list(t.stride()), dtype=str(t.dtype), format=p.get_npu_format(t), storage_bytes=p.npu_storage_nbytes(t), storage_offset=t.storage_offset())
++                    # Validate actual 256-expert native tensors; no page table, host
++                    # registration, or replacement of model parameters on these layers.
++                    validate_w8((type(layer.w13_scheme).__name__, type(layer.w2_scheme).__name__), desc, int(slots))
++                    print(f"STRATA_STORE layer={layer.layer_id} slots=256 bytes=0 backend=native_full", flush=True)
++                    return
+             from sglang.srt.hardware_backend.npu.moe.w8_paged_layer import W8PagedLayer
+             layer._strata_paged = W8PagedLayer(layer, int(slots))
+ 
+-- 
+2.43.0
+

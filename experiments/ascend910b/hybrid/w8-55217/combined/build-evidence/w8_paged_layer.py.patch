@@ -1,0 +1,80 @@
+--- frozen/w8_paged_layer.py
++++ combined/w8_paged_layer.py
+@@ -27,6 +27,8 @@
+ from .mapped_bank_w8 import MappedBank, admit_layer
+ from sglang.kernels.ops.moe.fast_decide import fast_decide
+ from sglang.kernels.ops.moe.compact_page_in import compact_page_in
++from sglang.kernels.ops.moe.fused_page_in_w8 import fused_page_in
++from .combined_forward import forward_mode
+ 
+ class W8PagedLayer:
+     def __init__(self,layer,k):
+@@ -55,6 +57,16 @@
+             if self.device_pager:raise ValueError('stage ring is only for the eager host pager')
+             from .w8_stage_ring import get_ring
+             self.ring=get_ring()
++        self.fused_decode = os.environ.get('STRATA_W8_FUSED_DECODE') == '1'
++        self.gather_small = os.environ.get('STRATA_W8_GATHER_SMALL_PREFILL') == '1'
++        if self.gather_small and not self.gather_prefill:
++            raise ValueError('small prefill gather requires mapped banks')
++        self.hybrid = None
++        if os.environ.get('STRATA_W8_COMBINED_H1') == '1':
++            if not (args.disable_cuda_graph and self.device_pager):
++                raise ValueError('H1 requires eager model execution and device page ownership')
++            from .combined_h1 import CombinedH1
++            self.hybrid = CombinedH1(self, args.model_path)
+         self.banks=[]
+         from .w8_contract import validate_w8
+         fields=[getattr(layer,f).detach() for f in FIELDS];self.e=fields[0].shape[0]
+@@ -90,10 +102,15 @@
+ 
+     def __call__(self,x,topk):
+         ids=topk.topk_ids.int();weights=topk.topk_weights
+-        if self.device_pager and 0<ids.numel()<=self.k:
++        mode = forward_mode.get()
++        decode = mode is None or mode.is_decode()
++        if self.hybrid is not None and mode is not None and mode.is_decode() and 0 < len(x) <= 16:
++            return self.hybrid.run(x, ids, weights)
++        if self.device_pager and 0<ids.numel()<=self.k and (decode or not self.gather_small):
+             T=ids.numel();rid=torch.empty_like(ids);rw=torch.empty_like(weights)
+             fast_decide[(1,)](ids,weights,self.step,self.se,self.es,self.ages,self.src,self.dst,self.cnt,rid,rw,T=T,E=self.e,K=self.k,BLOCK_T=1<<(T-1).bit_length(),BLOCK_K=1<<(self.k-1).bit_length())
+-            compact_page_in(self.hosts,self.slots,self.widths,self.src,self.dst,self.cnt,layout=self.layout)
++            page_in = fused_page_in if self.fused_decode and decode else compact_page_in
++            page_in(self.hosts,self.slots,self.widths,self.src,self.dst,self.cnt,layout=self.layout)
+             return native(x,rid,rw,self.fields)
+         prior = None
+         if getattr(self, 'reuse_prefill', False):
+@@ -117,8 +134,21 @@
+         if prior is not None and len(distinct)>self.k:
+             ys, misses, admitted = self._reuse_waves(x, ids, weights, flat, prior)
+         elif len(distinct)<=self.k:
+-            lease=self.ctl.acquire(distinct,copy,torch.npu.synchronize);self.ctl.validate(lease)
+-            remap=torch.tensor([lease[e][0] for e in flat],dtype=torch.int32,device=x.device).view_as(ids)
++            if self.gather_small:
++                owner = {expert: slot for slot, expert in enumerate(distinct)}
++                count = len(distinct)
++                self.src[:count].copy_(torch.tensor(distinct, dtype=torch.int32, device='cpu'))
++                self.dst[:count].copy_(torch.arange(count, dtype=torch.int32, device='cpu'))
++                self.cnt.fill_(count)
++                compact_page_in(self.hosts, self.slots, self.widths, self.src, self.dst,
++                                self.cnt, layout=self.layout)
++                misses = count
++                admitted[:count] = distinct
++                mapped = [owner[e] for e in flat]
++            else:
++                lease=self.ctl.acquire(distinct,copy,torch.npu.synchronize);self.ctl.validate(lease)
++                mapped = [lease[e][0] for e in flat]
++            remap=torch.tensor(mapped,dtype=torch.int32,device=x.device).view_as(ids)
+             ys=native(x,remap,weights,self.fields)
+         else:
+             # Keep original global permutation; split GMM on expert boundaries only.
+@@ -164,7 +194,8 @@
+             from .w8_prefill_ownership import publish
+             publish(self,admitted)
+         self.calls+=1
+-        if self.layer==0 and (self.calls<=10 or self.calls%64==0):print(f'STRATA_FORWARD layer=0 call={self.calls} rows={len(x)} misses={misses} bytes={misses*self.bytes} backend={"acl_ring_async" if self.ring is not None else "acl_sync_mmap"} retained={sum(e>=0 for e in admitted) if admitted is not None else 0}',flush=True)
++        phase = 'reuse' if prior is not None and len(distinct) > self.k else ('small_gather' if self.gather_small else 'wave')
++        if self.layer==4 and (self.calls<=4 or self.calls%256==0):print(f'STRATA_FORWARD layer={self.layer} phase={phase} call={self.calls} rows={len(x)} misses={misses} bytes={misses*self.bytes} backend={"acl_ring_async" if self.ring is not None else "acl_sync_mmap"} retained={sum(e>=0 for e in admitted) if admitted is not None else 0}',flush=True)
+         return ys.to(x.dtype)
+ 
+     def _reuse_waves(self, x, ids, weights, flat, prior):

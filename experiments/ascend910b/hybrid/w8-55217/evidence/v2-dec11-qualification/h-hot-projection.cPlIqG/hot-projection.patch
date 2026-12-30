@@ -1,0 +1,76 @@
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/hot_projection_w8.py b/python/sglang/srt/hardware_backend/npu/moe/hot_projection_w8.py
+new file mode 100644
+index 000000000..c70d37a6f
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/moe/hot_projection_w8.py
+@@ -0,0 +1,38 @@
++"""Fixed-size hot projections for calibrated H1, keeping CPU dispatch and final merge outside ACL Graph."""
++import time
++import torch
++from .w8_paged_layer import native
++
++
++class HotProjection:
++    def __init__(self, x, slot, fields):
++        self.fields = fields
++        self.x = torch.empty_like(x)
++        self.slots = torch.empty_like(slot)
++        self.route_rows = torch.arange(slot.numel(),device=x.device) // slot.shape[1]
++        self.ones = torch.ones((slot.numel(),1),dtype=x.dtype,device=x.device)
++        self.graph = None
++        self.replays = 0
++        self.capture_ms = None
++
++    def project(self):
++        rows = self.x.index_select(0,self.route_rows)
++        # Each cold row executes a dummy slot-0 projection; finish_joint replaces
++        # its value with the CPU result before any route weight is applied.
++        slots = self.slots.clamp_min(0).reshape(-1,1)
++        return native(rows,slots,self.ones,self.fields)
++
++    def run(self, x, slot, graph):
++        self.x.copy_(x); self.slots.copy_(slot)
++        if not graph:
++            return self.project()
++        if self.graph is None:
++            begin=time.perf_counter_ns()
++            self.project(); torch.npu.synchronize()
++            captured=torch.npu.NPUGraph()
++            with torch.npu.graph(captured):
++                self.output=self.project()
++            self.graph=captured
++            torch.npu.synchronize();self.capture_ms=(time.perf_counter_ns()-begin)/1e6
++        self.graph.replay();self.replays+=1
++        return self.output
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py b/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py
+index 51fdf8f9f..6ba12d316 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py
+@@ -44,6 +44,10 @@ class W8HybridLayer(W8PagedLayer):
+         self.joint = os.environ.get('STRATA_H_NATIVE_JOINT','0') == '1'
+         if self.joint and (self.return_mode not in ('H0','H1','H2') or self.policy != 'H'):
+             raise ValueError('native joint requires a fixed H0, H1 or H2 execution path')
++        self.hot_mode=os.environ.get('STRATA_H_HOT_PROJECTION','compact')
++        if self.hot_mode not in ('compact','fixed','graph') or (self.hot_mode!='compact' and not (self.joint and self.return_mode=='H1' and self.policy=='H')):
++            raise ValueError('fixed hot projection requires calibrated H1 on eager service')
++        self.hot_cache={}
+         self.initialized_hot=False
+         # All arms start with the same explicitly frozen placement, including short first requests.
+         policy_path=Path('/strata-policy.json');raw=policy_path.read_bytes();sha=hashlib.sha256(raw).hexdigest()
+@@ -83,7 +87,15 @@ class W8HybridLayer(W8PagedLayer):
+         if self.joint:
+             from .w8_joint_routes import native_hot_rows, finish_joint
+             future = None if mode == 'H0' else self.dispatch.submit(cold_job)
+-            hot_rows = native_hot_rows(x,slot,self.fields)
++            if getattr(self, 'hot_mode', 'compact') == 'compact' or len(x) not in (1,4,8,16):
++                hot_rows = native_hot_rows(x,slot,self.fields)
++            else:
++                from .hot_projection_w8 import HotProjection
++                # At most four bounded decode buckets per layer. The parent keeps
++                # fixed slot storage and owns allocation/eviction on this stream.
++                if len(x) not in self.hot_cache:
++                    self.hot_cache[len(x)] = HotProjection(x,slot,self.fields)
++                hot_rows = self.hot_cache[len(x)].run(x,slot,self.hot_mode=='graph')
+             if future is None:
+                 # H0 measures the cost with identical arithmetic and no compute overlap.
+                 torch.npu.current_stream(x.device).synchronize()

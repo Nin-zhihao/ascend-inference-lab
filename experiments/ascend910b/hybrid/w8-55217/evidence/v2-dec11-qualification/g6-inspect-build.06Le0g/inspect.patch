@@ -1,0 +1,17 @@
+--- stock/registry.py
++++ candidate/registry.py
+@@ -1564,6 +1564,14 @@
+ 
+ 
+ def _run() -> None:
++    if os.environ.get("STRATA_G6_INITIALIZE_INSPECTOR") == "1":
++        import torch
++        import torch_npu
++
++        torch.npu.set_device(0)
++        torch.empty(1, device="npu:0")
++        torch.npu.synchronize()
++        print("STRATA_G6_INSPECT_DEVICE", torch.npu.get_device_name(0), file=sys.stderr, flush=True)
+     # Setup plugins
+     from vllm.plugins import load_general_plugins
+ 

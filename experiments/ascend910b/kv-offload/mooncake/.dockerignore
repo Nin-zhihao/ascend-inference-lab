@@ -1,0 +1,4 @@
+*
+!Dockerfile.prefetch
+!patches/19472.diff
+!mooncake_transfer_engine_npu-*.whl

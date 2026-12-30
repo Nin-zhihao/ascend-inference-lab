@@ -1,0 +1,5 @@
+ARG CPU_IMAGE
+ARG PAGE_IMAGE
+FROM ${CPU_IMAGE} AS cpu
+FROM ${PAGE_IMAGE}
+COPY --from=cpu /sgl-workspace/sglang/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/ /sgl-workspace/sglang/python/sglang/srt/hardware_backend/npu/moe/strata_cpu/

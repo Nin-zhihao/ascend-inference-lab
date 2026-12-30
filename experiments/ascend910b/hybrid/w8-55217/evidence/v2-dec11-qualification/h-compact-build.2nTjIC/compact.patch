@@ -1,0 +1,51 @@
+diff --git a/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py b/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py
+index 33df3b389..51fdf8f9f 100644
+--- a/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py
++++ b/python/sglang/srt/hardware_backend/npu/moe/w8_hybrid_layer.py
+@@ -42,8 +42,8 @@ class W8HybridLayer(W8PagedLayer):
+             _SHARED=(executor,ThreadPoolExecutor(1),selector,calibration)
+         self.cpu,self.dispatch,self.selector,self.calibration=_SHARED;self.previous='P';self.steps=0
+         self.joint = os.environ.get('STRATA_H_NATIVE_JOINT','0') == '1'
+-        if self.joint and (self.return_mode != 'H1' or self.policy != 'H'):
+-            raise ValueError('native joint currently qualified for fixed H1 only')
++        if self.joint and (self.return_mode not in ('H0','H1','H2') or self.policy != 'H'):
++            raise ValueError('native joint requires a fixed H0, H1 or H2 execution path')
+         self.initialized_hot=False
+         # All arms start with the same explicitly frozen placement, including short first requests.
+         policy_path=Path('/strata-policy.json');raw=policy_path.read_bytes();sha=hashlib.sha256(raw).hexdigest()
+@@ -82,13 +82,31 @@ class W8HybridLayer(W8PagedLayer):
+             return routes
+         if self.joint:
+             from .w8_joint_routes import native_hot_rows, finish_joint
+-            future = self.dispatch.submit(cold_job)
++            future = None if mode == 'H0' else self.dispatch.submit(cold_job)
+             hot_rows = native_hot_rows(x,slot,self.fields)
+-            cold = future.result().to(x.device)  # preserve H1 FP32 route transport
+-            y = finish_joint(hot_rows,(slot<0,cold),ids,weights,x)
++            if future is None:
++                # H0 measures the cost with identical arithmetic and no compute overlap.
++                torch.npu.current_stream(x.device).synchronize()
++                result = cold_job()
++            else:
++                result = future.result()
++            if mode == 'H2':
++                # cold_job preserves flattened (token, rank) positions; each is unique.
++                # Scatter into the unweighted hot table, then use the same native finalize.
++                pos, rows = result
++                return_bytes = pos.numel()*pos.element_size() + rows.numel()*rows.element_size()
++                hot_rows.index_copy_(0, pos.to(x.device).long(), rows.to(x.device).to(x.dtype))
++                identity = torch.arange(ids.numel(),dtype=torch.int32,device=x.device)
++                y = torch.ops.npu.npu_moe_finalize_routing(hot_rows.contiguous(),skip1=None,
++                    skip2=None,bias=None,scales=weights.to(x.dtype),expanded_src_to_dst_row=identity,
++                    export_for_source_row=ids,drop_pad_mode=2)
++            else:
++                cold = result.to(x.device)
++                return_bytes = cold.numel()*cold.element_size()
++                y = finish_joint(hot_rows,(slot<0,cold),ids,weights,x)
+             self.steps += 1
+             if self.layer==0 and (self.steps<=10 or self.steps%64==0):
+-                print(f'STRATA_H_FORWARD mode=H1 combine=native_joint rows={len(x)} cold_routes={plan.cold_count} return_bytes={cold.numel()*cold.element_size()}',flush=True)
++                print(f'STRATA_H_FORWARD mode={mode} combine=native_joint rows={len(x)} cold_routes={plan.cold_count} return_bytes={return_bytes}',flush=True)
+             return y
+         if mode!='H0':future=self.dispatch.submit(cold_job)
+         hot=native(x,slot.clamp_min(0),weights.masked_fill(slot<0,0),self.fields)

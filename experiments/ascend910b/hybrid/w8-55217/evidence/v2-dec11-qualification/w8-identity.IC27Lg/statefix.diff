@@ -1,0 +1,19 @@
+--- stock/gdn.py
++++ b0/gdn.py
+@@ -111,10 +111,12 @@
+                     idx = tl.load(h0_indices + i_n)
+                     p_h0 = (
+                         h0_source
+-                        + idx * HV * K * V
+-                        + i_hv * K * V
+-                        + o_k[:, None] * V
+-                        + o_v[None, :]
++                        # Ascend chunk GDN stores temporal state as [HV, V, K],
++                        # while this decode kernel uses [K, V] tiles.
++                        + idx * HV * V * K
++                        + i_hv * V * K
++                        + o_v[None, :] * K
++                        + o_k[:, None]
+                     )
+ 
+                 for i in tl.range(0, t_len):

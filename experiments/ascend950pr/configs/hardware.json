@@ -1,0 +1,20 @@
+{
+  "container": "vllm-dsv4-dspark",
+  "model": "dsv4",
+  "url": "http://127.0.0.1:8000",
+  "cpu_allowed": "0-7,12-31",
+  "ssd_path": "/data/ascend950pr-hardware-bench",
+  "ssd_size_mib": 1024,
+  "sample_interval_seconds": 1,
+  "msprof": "/usr/local/Ascend/cann-9.3.0.P257/bin/msprof",
+  "msprof_options": {
+    "aic_metrics": "Memory,PipeUtilization",
+    "task_memory": "on",
+    "sys_profiling": "on",
+    "sys_interconnection_profiling": "on",
+    "sys_io_profiling": "on",
+    "hccl": "on",
+    "host_sys": "cpu,mem,numa,cache"
+  },
+  "inference_cases": ["A01", "A08", "D08", "E16", "G64", "H32"]
+}
