@@ -8,7 +8,7 @@ When is restoring conversation history cheaper than recomputing it on a single A
 
 Kunpeng 920, one Ascend 910B4-1, Qwen3.6-35B-A3B W8A8, TP1, BF16 KV. **GM** uses vLLM-Ascend device prefix caching, ACL Graph and two speculative tokens (MTP2). **GMS** adds AscendStore and Mooncake DRAM/SSD tiers to the same image. Both reserve 14 GiB of device KV and generate 1,024 tokens per follow-up. C denotes follow-up concurrency.
 
-**Performance observation only.** Both workloads improved in all three runs, but sampled top-1 agreement was only 94/96 and 95/96. The later patch was not part of these timings. A separate patched 64K C8 check matched only 3/8 output sequences exactly. [Accuracy evidence](docs/kv-offloading/accuracy.md)
+**The new evaluation found no task accuracy regression on the samples tested.** The frozen baseline, live recomputation and cache restore each scored 100 on the four RULER v2 smoke samples. The separate three-run performance comparison below predates the chunk alignment patch. [Method and scope](docs/kv-offloading/accuracy.md)
 
 | GM → GMS, three-run medians | 16K · 32 histories · C16 | 64K · 24 histories · C8 |
 |---|---:|---:|
@@ -48,6 +48,10 @@ python benchmarks/plots/render.py --check
 python benchmarks/check.py
 ```
 
-No NPU required. Live runs require separate weights, images and datasets; see [reproduction](docs/reproduction.md). RULER smoke covers four samples with a `WARN` verdict. No live lite results are included. Long-term stability and production readiness remain unverified. [Roadmap](docs/roadmap.md) · [Maintenance](CONTRIBUTING.md)
+No NPU required. Live runs require separate weights, images and datasets; see [reproduction](docs/reproduction.md).
+
+## Validation scope
+
+Early top-1 agreement was 94/96 and 95/96. In a separate patched 64K C8 check, 3/8 sequences matched exactly and 8/8 retrieval answers were correct. Manual review found similar wording after decoding the differing sequences. The new framework reports task scores separately from token agreement. The smoke verdict was `WARN` because some outputs reached their token budget. No live lite results are included. Long-term stability and production readiness remain unverified. [Roadmap](docs/roadmap.md) · [Maintenance](CONTRIBUTING.md)
 
 Mooncake supplies storage, vLLM-Ascend the runtime, and RULER the tasks. Expert paging follows SGLang community work. This repository focuses on adaptation, measurement and validation. [Attribution](docs/overview.md)

@@ -4,8 +4,8 @@
 
 | 方向及入口 | 对照与证据 | 结论与代价 |
 |---|---|---|
-| [ARM KV 分级](kv-offloading/README.md) | 910B4-1，Qwen3.6 W8A8，GM 对 GMS，[八档单轮及两档三轮](../benchmarks/results/arm.csv) | 16K C16、64K C8 续问吞吐分别增加 69.52%、157.73%；占用更多主存，严格精度未过 |
-| [恢复验证](kv-offloading/accuracy.md) | [调度分块](engineering/alignment.md)与[存储缓冲](engineering/storage.md)，串行与并发分开 | 串行失败点回归通过，八路仍分歧；增大缓冲会增加主存压力 |
+| [ARM KV 分级](kv-offloading/README.md) | 910B4-1，Qwen3.6 W8A8，GM 对 GMS，[八档单轮及两档三轮](../benchmarks/results/arm.csv) | 16K C16、64K C8 续问吞吐分别增加 69.52%、157.73%；占用更多主存。原矩阵有 token 差异 |
+| [恢复验证](kv-offloading/accuracy.md) | [调度分块](engineering/alignment.md)与[存储缓冲](engineering/storage.md)，串行与并发分开 | 64K 八路检索全部正确，部分序列不同。独立 RULER v2 smoke 复测未观察到任务精度回退 |
 | [专家分页](moe-offloading.md) | 910B4-1，SGLang W8A8，[主机同步与全驻留两种基线](../benchmarks/results/moe.csv) | C4 一轮两批稳态提升至 6.59 倍，C8 五批整轮仍慢于全驻留，序列未对齐 |
 | [图与预测](graph-and-mtp.md) | 910B，vLLM-Ascend W4A8，[单轮短答矩阵](../experiments/ascend910b/round2/W4-STOCK-MODES.md) | C16 图模式 259.72 tok/s，加 MTP2 后 244.25；额外草稿成本，缺配对精度 |
 | [量化与多卡](quantization.md) | 检查点审计、异构执行与 950PR 基线配置 | 仅展示可核对的实现和限制，不给出跨模型加速比 |

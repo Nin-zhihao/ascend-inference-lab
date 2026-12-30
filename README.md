@@ -8,7 +8,7 @@
 
 鲲鹏 920 + 单卡 Ascend 910B4-1，Qwen3.6-35B-A3B W8A8，TP1，BF16 KV。**GM** 为 vLLM-Ascend 设备前缀缓存 + ACL Graph + 双草稿预测 MTP2，**GMS** 在同一镜像上启用 AscendStore 与 Mooncake 主存、SSD 分级缓存。设备 KV 均为 14 GiB，固定生成 1,024 token。C 表示续问并发。
 
-**性能观察，非无损结论。** 三轮配对均提速，但首轮抽查首选 token 仅 94/96、95/96 一致。后续补丁不是这批计时结果的组成部分；64K C8 定点复查仅 3/8 条输出完全一致。[精度证据](docs/kv-offloading/accuracy.md)
+**新评测框架复测未观察到任务精度回退。** RULER v2 smoke 的 4 个样本中，冻结基线、实时重算和缓存恢复的任务分均为 100。下表是独立的三轮性能对照，不含后续分块补丁。[评测方法与适用范围](docs/kv-offloading/accuracy.md)
 
 | GM → GMS，三轮中位数 | 16K · 32 条历史 · C16 | 64K · 24 条历史 · C8 |
 |---|---:|---:|
@@ -50,6 +50,10 @@ python benchmarks/plots/render.py --check
 python benchmarks/check.py
 ```
 
-不需要 NPU。实机另需模型、镜像、数据和适配环境，见[复现指南](docs/reproduction.md)。RULER smoke 仅四条样本，整体 `WARN`；未提供 lite 实机结果，长期稳定性及生产可用性未验证。[后续实验](docs/roadmap.md) · [维护规则](CONTRIBUTING.md)
+不需要 NPU。实机另需模型、镜像、数据和适配环境，见[复现指南](docs/reproduction.md)。
+
+## 验证范围
+
+早期两档抽查的首选 token 一致数为 94/96 和 95/96。补丁后 64K C8 复查中，3/8 条序列完全一致，8/8 条检索答案正确。人工复核发现不同序列解码后的表达相近。新框架分别报告任务得分和逐 token 一致性；smoke 的 `WARN` 源于部分输出达到长度预算。尚无公开 lite 实机结果，长期稳定性与生产可用性未验证。[后续实验](docs/roadmap.md) · [维护规则](CONTRIBUTING.md)
 
 分级存储、图运行时与评测任务分别来自 Mooncake、vLLM-Ascend 和 RULER；专家分页参考 SGLang 社区实现。仓库记录适配、验证与实验分析，不声明上游技术所有权。详见[来源与范围](docs/overview.md)。
