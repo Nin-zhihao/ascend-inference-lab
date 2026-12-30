@@ -37,7 +37,7 @@ def save(fig, name, title, sub, arch=False):
     target = ROOT/'assets'/('architecture' if arch else 'benchmarks')/(name+'.svg')
     buf = BytesIO()
     fig.savefig(buf,format='svg',metadata={'Date':None},facecolor='white')
-    publish(target,buf.getvalue())
+    publish(target,buf.getvalue().replace(b' \n', b'\n'))
     if '--preview' in sys.argv:
         fig.savefig(ROOT.parent/(name+'.png'),dpi=90)
     plt.close(fig)
