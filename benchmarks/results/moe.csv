@@ -1,0 +1,4 @@
+batch,window,baseline,paged,baseline_tok_s,paged_tok_s
+4,decode32-224,host sync,graph paging,19.77,130.32
+8,end-to-end,resident,graph paging,180.24,69.24
+8,decode32-96,resident,graph paging,416.95,242.83

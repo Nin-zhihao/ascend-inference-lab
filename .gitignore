@@ -30,4 +30,9 @@ accuracy-results/*
 !accuracy-results/ruler-v2-smoke01/
 accuracy-results/ruler-v2-smoke01/logs/
 results/
+!/benchmarks/results/
+/benchmarks/results/*
+!/benchmarks/results/arm.csv
+!/benchmarks/results/moe.csv
+!/benchmarks/results/summary.csv
 **/evidence/**/context/
